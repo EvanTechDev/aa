@@ -1,0 +1,12 @@
+node_modules/
+dist/
+data/
+tools/kgm-decoder*
+*.log
+.test-tmp/
+.smoke/
+.desktop-smoke/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/binaries/
+.DS_Store

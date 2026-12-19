@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "播放器主窗口",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:allow-open"]
+}

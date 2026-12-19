@@ -1,0 +1,21 @@
+[package]
+name = "shenglang-radio"
+version = "0.1.0"
+description = "播放器桌面应用"
+edition = "2021"
+
+[lib]
+name = "shenglang_radio_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-shell = "2"
+tauri-plugin-dialog = "2"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

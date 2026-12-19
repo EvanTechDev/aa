@@ -1,0 +1,45 @@
+{
+  "name": "shenglang-radio-player",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently --kill-others --names API,WEB \"bun run dev:server\" \"bun run dev:web\"",
+    "dev:server": "bun --watch server/index.ts",
+    "dev:web": "bunx vite",
+    "build": "bunx vite build",
+    "start": "bun server/index.ts",
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit",
+    "setup:kgm": "bun scripts/install-kgm-decoder.ts",
+    "desktop:prepare": "bun run build && bun run setup:kgm && bun run scripts/build-desktop-server.ts",
+    "desktop:build": "tauri build",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@radix-ui/react-dialog": "latest",
+    "@radix-ui/react-slider": "latest",
+    "@radix-ui/react-switch": "latest",
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
+    "class-variance-authority": "latest",
+    "clsx": "latest",
+    "lucide-react": "latest",
+    "react": "latest",
+    "react-dom": "latest",
+    "tailwind-merge": "latest"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "latest",
+    "@tauri-apps/cli": "^2.13.1",
+    "@types/bun": "latest",
+    "@types/node": "latest",
+    "@types/react": "latest",
+    "@types/react-dom": "latest",
+    "@vitejs/plugin-react": "latest",
+    "concurrently": "latest",
+    "tailwindcss": "latest",
+    "typescript": "latest",
+    "vite": "latest"
+  }
+}

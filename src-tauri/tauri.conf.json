@@ -1,0 +1,39 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "播放器",
+  "version": "0.1.0",
+  "identifier": "com.shenglang.radio",
+  "build": {
+    "frontendDist": "../dist",
+    "beforeBuildCommand": "bun run desktop:prepare"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "播放器",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "externalBin": ["binaries/radio-server"],
+    "resources": {
+      "../dist": "dist",
+      "../tools/kgm-decoder.exe": "tools/kgm-decoder.exe",
+      "../third_party": "third_party"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese"]
+      }
+    }
+  }
+}
