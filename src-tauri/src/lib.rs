@@ -42,7 +42,7 @@ fn wait_for_server(port: u16) -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -91,13 +91,14 @@ pub fn run() {
                 .build()?;
             Ok(())
         })
-        .on_event(|app, event| {
-            if matches!(event, RunEvent::Exit) {
-                if let Some(process) = app.try_state::<ServerProcess>() {
-                    process.kill();
-                }
-            }
-        })
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("播放器启动失败");
+
+    app.run(|app_handle, event| {
+        if matches!(event, RunEvent::Exit) {
+            if let Some(process) = app_handle.try_state::<ServerProcess>() {
+                process.kill();
+            }
+        }
+    });
 }
