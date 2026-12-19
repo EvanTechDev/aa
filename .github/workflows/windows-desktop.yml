@@ -39,10 +39,11 @@ jobs:
       - name: Install frontend dependencies
         run: bun install --frozen-lockfile
 
-      - name: Test and typecheck
-        run: |
-          bun test
-          bun run typecheck
+      - name: Test
+        run: bun test
+
+      - name: Typecheck
+        run: bun run typecheck
 
       - name: Build Tauri NSIS installer
         run: bunx tauri build --bundles nsis

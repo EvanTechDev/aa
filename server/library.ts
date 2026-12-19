@@ -56,11 +56,15 @@ function emptyResult(): ImportResult {
   return { imported: [], skipped: [], errors: [] };
 }
 
-export function normalizeSourcePath(
+export function normalizeSourcePath(path: string): string {
+  return normalize(resolve(path));
+}
+
+export function sourcePathKey(
   path: string,
   platform: NodeJS.Platform = process.platform,
 ): string {
-  const normalized = normalize(resolve(path));
+  const normalized = normalizeSourcePath(path);
   return platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 
@@ -235,7 +239,7 @@ export class LibraryImporter {
             state.tracks.some(
               (track) =>
                 track.sourcePath !== undefined &&
-                normalizeSourcePath(track.sourcePath) === canonicalSource,
+                sourcePathKey(track.sourcePath) === sourcePathKey(canonicalSource),
             )
           ) {
             result.skipped.push(canonicalSource);
@@ -329,7 +333,7 @@ export class LibraryImporter {
         state.tracks.some(
           (track) =>
             track.sourcePath !== undefined &&
-            normalizeSourcePath(track.sourcePath) === canonicalSource,
+            sourcePathKey(track.sourcePath) === sourcePathKey(canonicalSource),
         )
       ) {
         result.skipped.push(canonicalSource);

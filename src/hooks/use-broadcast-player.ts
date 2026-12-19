@@ -6,6 +6,7 @@ import {
   type Track,
 } from "@shared/types";
 import { createGainCurves, planEnvelope } from "@/lib/envelope";
+import { ENDING_ECHO, planEndingEcho } from "@/lib/ending-echo";
 import { planAutoGap } from "@/lib/transition";
 import { clamp } from "@/lib/utils";
 
@@ -25,6 +26,12 @@ export interface PlayerSnapshot {
 interface AnalysisResult {
   duration: number;
   analysis: FadeAnalysis;
+}
+
+interface EndingEchoGraph {
+  input: GainNode;
+  output: GainNode;
+  feedback: GainNode;
 }
 
 const INITIAL_SNAPSHOT: PlayerSnapshot = {
@@ -47,6 +54,7 @@ export function useBroadcastPlayer(
   const contextRef = useRef<AudioContext | null>(null);
   const toneFilterRef = useRef<BiquadFilterNode | null>(null);
   const gainRef = useRef<GainNode | null>(null);
+  const echoRef = useRef<EndingEchoGraph | null>(null);
   const currentTrackRef = useRef<Track | null>(null);
   const analysisRef = useRef<FadeAnalysis | null>(null);
   const queueRef = useRef(queue);
@@ -97,6 +105,49 @@ export function useBroadcastPlayer(
     filter.frequency.setValueAtTime(20000, context.currentTime);
   }, []);
 
+  const silenceEcho = useCallback(() => {
+    const context = contextRef.current;
+    const echo = echoRef.current;
+    if (!context || !echo) return;
+    const now = context.currentTime;
+    for (const param of [echo.input.gain, echo.output.gain, echo.feedback.gain]) {
+      param.cancelScheduledValues(now);
+      param.setValueAtTime(0, now);
+    }
+  }, []);
+
+  const resetEcho = useCallback((flushSeconds: number) => {
+    const context = contextRef.current;
+    const echo = echoRef.current;
+    if (!context || !echo) return;
+    const now = context.currentTime;
+    const restoredAt = now + flushSeconds;
+    echo.input.gain.cancelScheduledValues(now);
+    echo.input.gain.setValueAtTime(0, now);
+    echo.feedback.gain.cancelScheduledValues(now);
+    echo.feedback.gain.setValueAtTime(0, now);
+    echo.feedback.gain.setValueAtTime(ENDING_ECHO.feedback, restoredAt);
+    echo.output.gain.cancelScheduledValues(now);
+    echo.output.gain.setValueAtTime(0, now);
+    echo.output.gain.setValueAtTime(0, now + Math.max(0, flushSeconds - 0.03));
+    echo.output.gain.linearRampToValueAtTime(1, restoredAt);
+  }, []);
+
+  const fadeEcho = useCallback((duration: number) => {
+    const context = contextRef.current;
+    const echo = echoRef.current;
+    if (!context || !echo) return;
+    const now = context.currentTime;
+    echo.input.gain.cancelScheduledValues(now);
+    echo.input.gain.setValueAtTime(0, now);
+    for (const param of [echo.output.gain, echo.feedback.gain]) {
+      const startGain = param.value;
+      param.cancelScheduledValues(now);
+      param.setValueAtTime(startGain, now);
+      param.linearRampToValueAtTime(0, now + duration);
+    }
+  }, []);
+
   const nextTrack = useCallback(() => {
     const tracks = queueRef.current;
     const current = currentTrackRef.current;
@@ -125,6 +176,8 @@ export function useBroadcastPlayer(
     const analyzedEnd = analysisRef.current?.effectiveEnd ?? 0;
     const effectiveEnd = analyzedEnd > audio.currentTime ? analyzedEnd : duration;
     const remaining = Math.max(0.05, effectiveEnd - audio.currentTime);
+    const echoPlan = planEndingEcho(remaining);
+    resetEcho(echoPlan.flushSeconds);
     const plan = planEnvelope({
       remaining,
       targetGain: targetVolume(),
@@ -163,11 +216,24 @@ export function useBroadcastPlayer(
       toneFilter.frequency.setValueAtTime(20000, now);
     }
 
+    const echo = echoRef.current;
+    if (echo) {
+      const echoStart = now + plan.fadeStart;
+      echo.input.gain.setValueAtTime(0, echoStart);
+      echo.input.gain.linearRampToValueAtTime(1, echoStart + Math.min(0.05, plan.release));
+      echo.input.gain.setValueAtTime(0, now + echoPlan.mainEnd);
+      echo.output.gain.setValueAtTime(1, now + echoPlan.mainEnd);
+      echo.output.gain.setValueAtTime(1, now + echoPlan.tailFadeStart);
+      echo.output.gain.linearRampToValueAtTime(0, now + echoPlan.finishAt);
+      echo.feedback.gain.setValueAtTime(ENDING_ECHO.feedback, now + echoPlan.tailFadeStart);
+      echo.feedback.gain.linearRampToValueAtTime(0, now + echoPlan.finishAt);
+    }
+
     endTimerRef.current = setTimeout(
       () => finishTrackRef.current(),
-      remaining * 1000 + 80,
+      echoPlan.finishAt * 1000 + 80,
     );
-  }, [clearTimer, targetVolume]);
+  }, [clearTimer, resetEcho, targetVolume]);
 
   scheduleEnvelopeRef.current = scheduleEnvelope;
 
@@ -204,6 +270,7 @@ export function useBroadcastPlayer(
       gain.gain.cancelScheduledValues(context.currentTime);
       gain.gain.setValueAtTime(0, context.currentTime);
     }
+    silenceEcho();
     update({ currentTime: analysisRef.current?.effectiveEnd ?? audio?.currentTime ?? 0 });
     const next = nextTrack();
     endingRef.current = false;
@@ -212,7 +279,7 @@ export function useBroadcastPlayer(
     } else {
       update({ status: "idle", gapRemaining: 0 });
     }
-  }, [beginGap, clearTimer, nextTrack, update]);
+  }, [beginGap, clearTimer, nextTrack, silenceEcho, update]);
 
   finishTrackRef.current = finishTrack;
 
@@ -237,9 +304,34 @@ export function useBroadcastPlayer(
       toneFilter.connect(gain);
       gain.connect(limiter);
       limiter.connect(context.destination);
+
+      const echoInput = context.createGain();
+      const echoOutput = context.createGain();
+      const delay = context.createDelay(1);
+      const feedback = context.createGain();
+      const damping = context.createBiquadFilter();
+      const wet = context.createGain();
+      echoInput.gain.value = 0;
+      echoOutput.gain.value = 0;
+      feedback.gain.value = 0;
+      delay.delayTime.value = ENDING_ECHO.delaySeconds;
+      damping.type = "lowpass";
+      damping.frequency.value = ENDING_ECHO.dampingHz;
+      damping.Q.value = 0.2;
+      wet.gain.value = ENDING_ECHO.wetGain;
+      gain.connect(echoInput);
+      echoInput.connect(delay);
+      delay.connect(wet);
+      wet.connect(echoOutput);
+      echoOutput.connect(limiter);
+      delay.connect(damping);
+      damping.connect(feedback);
+      feedback.connect(delay);
+
       contextRef.current = context;
       toneFilterRef.current = toneFilter;
       gainRef.current = gain;
+      echoRef.current = { input: echoInput, output: echoOutput, feedback };
     }
     if (contextRef.current.state === "suspended") await contextRef.current.resume();
   }, []);
@@ -249,6 +341,7 @@ export function useBroadcastPlayer(
     clearPlaybackTimers();
     endingRef.current = false;
     audioRef.current?.pause();
+    silenceEcho();
     const previousContext = contextRef.current;
     const previousGain = gainRef.current;
     if (previousContext && previousGain) {
@@ -329,7 +422,7 @@ export function useBroadcastPlayer(
       const message = cause instanceof Error ? cause.message : "音频播放失败";
       update({ error: message, status: "idle" });
     }
-  }, [analyze, clearPlaybackTimers, ensureGraph, resetTone, scheduleEnvelope, update]);
+  }, [analyze, clearPlaybackTimers, ensureGraph, resetTone, scheduleEnvelope, silenceEcho, update]);
 
   playTrackRef.current = playTrack;
 
@@ -365,8 +458,9 @@ export function useBroadcastPlayer(
   const pause = useCallback(() => {
     clearTimer(endTimerRef);
     audioRef.current?.pause();
+    silenceEcho();
     update({ status: "paused" });
-  }, [clearTimer, update]);
+  }, [clearTimer, silenceEcho, update]);
 
   const resume = useCallback(async () => {
     try {
@@ -388,8 +482,12 @@ export function useBroadcastPlayer(
     audio.currentTime = clamp(time, 0, Math.max(0, end - 0.05));
     update({ currentTime: audio.currentTime });
     resetTone();
-    if (!audio.paused) scheduleEnvelope(true);
-  }, [resetTone, scheduleEnvelope, update]);
+    if (!audio.paused) {
+      scheduleEnvelope(true);
+    } else {
+      silenceEcho();
+    }
+  }, [resetTone, scheduleEnvelope, silenceEcho, update]);
 
   const stop = useCallback(() => {
     const generation = ++generationRef.current;
@@ -399,10 +497,12 @@ export function useBroadcastPlayer(
     const audio = audioRef.current;
     if (!context || !gain || !audio || audio.paused) {
       audio?.pause();
+      silenceEcho();
       update({ status: "idle", enabled: false, gapRemaining: 0 });
       return;
     }
     update({ status: "stopping", gapRemaining: 0 });
+    fadeEcho(1);
     const now = context.currentTime;
     const startGain = gain.gain.value;
     gain.gain.cancelScheduledValues(now);
@@ -411,9 +511,10 @@ export function useBroadcastPlayer(
     actionTimerRef.current = setTimeout(() => {
       if (generation !== generationRef.current) return;
       audio.pause();
+      silenceEcho();
       update({ status: "idle", enabled: false });
     }, 1000);
-  }, [clearPlaybackTimers, update]);
+  }, [clearPlaybackTimers, fadeEcho, silenceEcho, update]);
 
   const skip = useCallback(() => {
     const next = nextTrack();
@@ -435,13 +536,15 @@ export function useBroadcastPlayer(
     gain.gain.cancelScheduledValues(now);
     gain.gain.setValueAtTime(startGain, now);
     gain.gain.linearRampToValueAtTime(0, now + 0.45);
+    fadeEcho(0.45);
     update({ status: "stopping" });
     actionTimerRef.current = setTimeout(() => {
       if (generation !== generationRef.current) return;
       audio.pause();
+      silenceEcho();
       beginGap(next);
     }, 450);
-  }, [beginGap, clearPlaybackTimers, nextTrack, stop, update]);
+  }, [beginGap, clearPlaybackTimers, fadeEcho, nextTrack, silenceEcho, stop, update]);
 
   useEffect(() => {
     queueRef.current = queue;
@@ -473,7 +576,14 @@ export function useBroadcastPlayer(
     const audio = new Audio();
     audio.preload = "auto";
     audioRef.current = audio;
-    const onEnded = () => finishTrackRef.current();
+    const onEnded = () => {
+      if (!snapshotRef.current.currentTrackId) return;
+      clearTimer(endTimerRef);
+      endTimerRef.current = setTimeout(
+        () => finishTrackRef.current(),
+        planEndingEcho(0).finishAt * 1000 + 80,
+      );
+    };
     const onError = () => {
       if (!snapshotRef.current.currentTrackId || snapshotRef.current.status === "idle") return;
       update({ error: "音频读取失败，将按播放规则继续" });
@@ -488,14 +598,16 @@ export function useBroadcastPlayer(
     }, 250);
     return () => {
       generationRef.current += 1;
+      clearTimer(endTimerRef);
       clearPlaybackTimers();
       clearInterval(ticker);
       audio.removeEventListener("ended", onEnded);
       audio.removeEventListener("error", onError);
       audio.pause();
+      silenceEcho();
       void contextRef.current?.close();
     };
-  }, [clearPlaybackTimers, update]);
+  }, [clearPlaybackTimers, clearTimer, silenceEcho, update]);
 
   return {
     ...snapshot,

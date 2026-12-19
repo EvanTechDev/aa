@@ -18,6 +18,7 @@ import {
   validateScheduleCreate,
   validateSchedulePatch,
   validateSettingsPatch,
+  validateTrackOrder,
   validateTrackPatch,
 } from "./validation.ts";
 
@@ -179,6 +180,17 @@ export async function createApplication(
         throw new HttpError(400, "path must be a non-empty string");
       }
       return Response.json(await importer.scanDirectory(input.path.trim()));
+    }
+
+    if (pathname === "/api/tracks/order") {
+      method(request, "PUT");
+      const body = await jsonBody(request);
+      const orderedTracks = await store.update((state) => {
+        const trackIds = validateTrackOrder(body, state.tracks);
+        state.tracks = trackIds.map((id) => findTrack(state.tracks, id));
+        return state.tracks;
+      });
+      return Response.json(orderedTracks);
     }
 
     const trackId = routeId(pathname, "tracks");

@@ -113,7 +113,7 @@ export function StudioPage({ tracks, queue, settings, player, onSettings }: Stud
             <Button variant="outline" size="icon-lg" onClick={player.skip} disabled={queue.length < 2 || isBusy} aria-label="下一首">
               <SkipForward className="size-5" />
             </Button>
-            <Button variant="ghost" onClick={player.stop} disabled={player.status === "idle" || isBusy} className="ml-1">
+             <Button variant="ghost" onClick={player.stop} disabled={player.status === "idle" || isBusy} className="ml-1">
               <CircleStop />
               1 秒停止
             </Button>

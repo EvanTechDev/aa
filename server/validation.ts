@@ -293,6 +293,19 @@ function trackIdsValue(value: unknown, tracks: Track[]): string[] {
   return [...value] as string[];
 }
 
+export function validateTrackOrder(input: unknown, tracks: Track[]): string[] {
+  const body = requireObject(input);
+  rejectUnknownKeys(body, ["trackIds"]);
+  const trackIds = trackIdsValue(required(body, "trackIds"), tracks);
+  if (new Set(trackIds).size !== trackIds.length) {
+    throw new HttpError(400, "trackIds must not contain duplicates");
+  }
+  if (trackIds.length !== tracks.length) {
+    throw new HttpError(400, "trackIds must contain every track exactly once");
+  }
+  return trackIds;
+}
+
 export function validatePlaylistCreate(
   input: unknown,
   tracks: Track[],

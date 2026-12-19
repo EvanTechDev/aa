@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowUp,
   FolderInput,
+  GripVertical,
   ListPlus,
   Pencil,
   Play,
@@ -13,6 +14,9 @@ import {
 import type { DecoderStatus, ImportResult, Playlist, Settings, Track } from "@shared/types";
 import { api } from "@/lib/api";
 import { isDesktopApp } from "@/lib/runtime";
+import { errorMessage } from "@/lib/error-message";
+import { estimatePlaybackDuration } from "@/lib/playback-duration";
+import { reorderTrackIds } from "@/lib/playlist-order";
 import { cn, formatTime } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
@@ -88,7 +92,7 @@ function ImportDialog({ decoder, onRefresh }: Pick<LibraryPageProps, "decoder" |
       if (paths.length === 0) return;
       await finish(directory ? await api.scan(paths[0]) : await api.importPaths(paths));
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "读取本地文件失败");
+      setError(`读取本地文件失败：${errorMessage(cause, "未知错误")}`);
     } finally {
       setBusy(null);
     }
@@ -232,14 +236,27 @@ export function LibraryPage({ tracks, playlists, settings, decoder, onRefresh, o
   const [query, setQuery] = useState("");
   const [newPlaylist, setNewPlaylist] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [draggedId, setDraggedId] = useState<string | null>(null);
+  const [dragOverId, setDragOverId] = useState<string | null>(null);
   const selected = playlists.find((playlist) => playlist.id === selectedId) ?? null;
+  const canReorder = selected !== null || tracks.length > 1;
+  const visibleTracks = useMemo(() => selected
+    ? selected.trackIds.map((id) => tracks.find((track) => track.id === id)).filter((track): track is Track => Boolean(track))
+    : tracks, [selected, tracks]);
+  const trackPositions = useMemo(
+    () => new Map(visibleTracks.map((track, index) => [track.id, index])),
+    [visibleTracks],
+  );
   const selectedTracks = useMemo(() => {
-    const source = selected
-      ? selected.trackIds.map((id) => tracks.find((track) => track.id === id)).filter((track): track is Track => Boolean(track))
-      : tracks;
     const normalized = query.trim().toLowerCase();
-    return normalized ? source.filter((track) => `${track.title} ${track.artist}`.toLowerCase().includes(normalized)) : source;
-  }, [query, selected, tracks]);
+    return normalized
+      ? visibleTracks.filter((track) => `${track.title} ${track.artist}`.toLowerCase().includes(normalized))
+      : visibleTracks;
+  }, [query, visibleTracks]);
+  const durationSummary = useMemo(
+    () => estimatePlaybackDuration(visibleTracks, settings.gapSeconds),
+    [settings.gapSeconds, visibleTracks],
+  );
 
   const run = async (action: () => Promise<unknown>) => {
     setError(null);
@@ -265,14 +282,29 @@ export function LibraryPage({ tracks, playlists, settings, decoder, onRefresh, o
     }
   };
 
+  const updateOrder = (trackIds: string[]) => selected
+    ? api.updatePlaylist(selected.id, { trackIds })
+    : api.updateTrackOrder(trackIds);
+
   const move = (trackId: string, direction: -1 | 1) => {
-    if (!selected) return;
-    const index = selected.trackIds.indexOf(trackId);
+    const currentIds = selected ? selected.trackIds : tracks.map((track) => track.id);
+    const index = currentIds.indexOf(trackId);
     const target = index + direction;
-    if (index < 0 || target < 0 || target >= selected.trackIds.length) return;
-    const trackIds = [...selected.trackIds];
+    if (index < 0 || target < 0 || target >= currentIds.length) return;
+    const trackIds = [...currentIds];
     [trackIds[index], trackIds[target]] = [trackIds[target], trackIds[index]];
-    void run(() => api.updatePlaylist(selected.id, { trackIds }));
+    void run(() => updateOrder(trackIds));
+  };
+
+  const reorder = (targetId: string) => {
+    if (!draggedId) return;
+    const sourceId = draggedId;
+    setDraggedId(null);
+    setDragOverId(null);
+    const currentIds = selected ? selected.trackIds : tracks.map((track) => track.id);
+    const trackIds = reorderTrackIds(currentIds, sourceId, targetId);
+    if (trackIds === currentIds) return;
+    void run(() => updateOrder(trackIds));
   };
 
   return (
@@ -324,12 +356,36 @@ export function LibraryPage({ tracks, playlists, settings, decoder, onRefresh, o
             <Input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索标题或艺术家" aria-label="搜索标题或艺术家" className="pl-9" />
           </div>
 
+          <div className="flex items-center justify-between gap-3 px-1 text-xs text-muted-foreground">
+            <span>
+              共 {visibleTracks.length} 首 · 预计 {formatTime(durationSummary.seconds)}
+              {durationSummary.pending > 0 ? ` · ${durationSummary.pending} 首待分析` : ""}
+            </span>
+            {canReorder ? <span className="hidden sm:inline">拖拽手柄排序</span> : null}
+          </div>
+
           <div className="overflow-hidden rounded-xl border border-border bg-card">
             <div className="hidden grid-cols-[36px_minmax(180px,1fr)_64px_230px] gap-3 border-b border-border px-4 py-2.5 text-xs text-muted-foreground md:grid">
               <span /><span>歌曲</span><span>时长</span><span className="text-right">操作</span>
             </div>
-            {selectedTracks.map((track, index) => (
-              <div key={track.id} className="grid grid-cols-[36px_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-2 border-b border-border px-3 py-3 last:border-0 sm:px-4 md:grid-cols-[36px_minmax(180px,1fr)_64px_230px] md:gap-3">
+            {selectedTracks.map((track) => (
+              <div
+                key={track.id}
+                onDragOver={canReorder ? (event) => {
+                  event.preventDefault();
+                  event.dataTransfer.dropEffect = "move";
+                  if (dragOverId !== track.id) setDragOverId(track.id);
+                } : undefined}
+                onDrop={canReorder ? (event) => {
+                  event.preventDefault();
+                  reorder(track.id);
+                } : undefined}
+                className={cn(
+                  "grid grid-cols-[36px_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-2 border-b border-border px-3 py-3 last:border-0 sm:px-4 md:grid-cols-[36px_minmax(180px,1fr)_64px_230px] md:gap-3",
+                  draggedId === track.id && "opacity-45",
+                  dragOverId === track.id && draggedId !== track.id && "bg-accent",
+                )}
+              >
                 <Button variant="ghost" size="icon" onClick={() => void onPlay(track)} aria-label={`播放${track.title}`} className="row-span-2 self-start text-primary md:row-span-1 md:self-center"><Play /></Button>
                 <div className="min-w-0">
                   <p className="truncate text-sm font-medium">{track.title}</p>
@@ -337,7 +393,23 @@ export function LibraryPage({ tracks, playlists, settings, decoder, onRefresh, o
                 </div>
                 <span className="text-xs tabular-nums text-muted-foreground">{formatTime(track.duration)}</span>
                 <div className="col-span-2 col-start-2 flex flex-wrap items-center justify-start gap-0.5 md:col-span-1 md:col-start-auto md:justify-end">
-                  {selected ? <><Button variant="ghost" size="icon" onClick={() => move(track.id, -1)} disabled={index === 0} aria-label={`上移${track.title}`}><ArrowUp /></Button><Button variant="ghost" size="icon" onClick={() => move(track.id, 1)} disabled={index === selectedTracks.length - 1} aria-label={`下移${track.title}`}><ArrowDown /></Button></> : null}
+                  {canReorder ? <><Button
+                    variant="ghost"
+                    size="icon"
+                    draggable
+                    onDragStart={(event) => {
+                      event.dataTransfer.effectAllowed = "move";
+                      event.dataTransfer.setData("text/plain", track.id);
+                      setDraggedId(track.id);
+                    }}
+                    onDragEnd={() => {
+                      setDraggedId(null);
+                      setDragOverId(null);
+                    }}
+                    className="cursor-grab text-muted-foreground active:cursor-grabbing"
+                    aria-label={`拖拽排序${track.title}`}
+                    title="拖拽排序"
+                  ><GripVertical /></Button><Button variant="ghost" size="icon" onClick={() => move(track.id, -1)} disabled={trackPositions.get(track.id) === 0} aria-label={`上移${track.title}`}><ArrowUp /></Button><Button variant="ghost" size="icon" onClick={() => move(track.id, 1)} disabled={trackPositions.get(track.id) === visibleTracks.length - 1} aria-label={`下移${track.title}`}><ArrowDown /></Button></> : null}
                   <TrackEditor key={track.id} track={track} settings={settings} onRefresh={onRefresh} />
                   {selected ? <Button variant="ghost" size="icon" onClick={() => void run(() => api.updatePlaylist(selected.id, { trackIds: selected.trackIds.filter((id) => id !== track.id) }))} aria-label={`从列表移除${track.title}`}><Trash2 /></Button> : <>
                     {playlists.length ? <select aria-label={`把${track.title}加入列表`} value="" onChange={(event) => addToPlaylist(track, event.target.value)} className="h-8 w-28 rounded-md border border-input bg-background px-2 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring/30"><option value="">加入列表</option>{playlists.map((playlist) => <option key={playlist.id} value={playlist.id}>{playlist.name}</option>)}</select> : null}

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type {
   AppState,
@@ -191,6 +191,50 @@ describe("HTTP API", () => {
     const patched = await patchResponse.json() as Track;
     expect(patched.title).toBe("Edited");
     expect(patched.analysis?.fadeOutSeconds).toBe(3);
+  });
+
+  test("reorders all tracks without changing track metadata", async () => {
+    const { app } = await makeApplication();
+    const first = (await upload(app, "Artist - First.mp3")).imported[0];
+    const second = (await upload(app, "Artist - Second.mp3")).imported[0];
+    const third = (await upload(app, "Artist - Third.mp3")).imported[0];
+    const before = app.store.snapshot().tracks;
+
+    const response = await app.fetch(
+      request(
+        "/api/tracks/order",
+        jsonRequest("PUT", { trackIds: [third.id, first.id, second.id] }),
+      ),
+    );
+
+    expect(response.status).toBe(200);
+    const ordered = await response.json() as Track[];
+    expect(ordered.map((track) => track.id)).toEqual([third.id, first.id, second.id]);
+    expect(app.store.snapshot().tracks).toEqual([before[2], before[0], before[1]]);
+  });
+
+  test("rejects invalid full track orders without changing the library", async () => {
+    const { app } = await makeApplication();
+    const first = (await upload(app, "Artist - First.mp3")).imported[0];
+    const second = (await upload(app, "Artist - Second.mp3")).imported[0];
+    const third = (await upload(app, "Artist - Third.mp3")).imported[0];
+    const before = app.store.snapshot().tracks;
+    const invalidOrders: unknown[] = [
+      first.id,
+      [first.id, second.id],
+      [first.id, first.id, third.id],
+      [first.id, second.id, "missing"],
+      [first.id, second.id, 3],
+    ];
+
+    for (const trackIds of invalidOrders) {
+      const response = await app.fetch(
+        request("/api/tracks/order", jsonRequest("PUT", { trackIds })),
+      );
+      expect(response.status).toBe(400);
+      expect((await response.json()).error).toBeTruthy();
+      expect(app.store.snapshot().tracks).toEqual(before);
+    }
   });
 
   test("imports local paths without copying, serves ranges, deduplicates, and preserves sources", async () => {
@@ -416,12 +460,7 @@ describe("HTTP API", () => {
   test("decodes direct KGM imports into session cache without touching the source", async () => {
     const root = await mkdtemp(join(import.meta.dir, ".tmp-app-"));
     temporaryDirectories.push(root);
-    const decoderPath = join(root, "fake-kgm-decoder");
-    await writeFile(
-      decoderPath,
-      "#!/bin/sh\nprintf 'decoded-audio' > \"${1%.kgm}.mp3\"\n",
-    );
-    await chmod(decoderPath, 0o755);
+    const decoderPath = process.execPath;
     const app = await createApplication({
       dataDir: join(root, "data"),
       distDir: join(root, "dist"),
@@ -432,7 +471,10 @@ describe("HTTP API", () => {
     const sourceDirectory = join(root, "source");
     await mkdir(sourceDirectory);
     const sourcePath = join(sourceDirectory, "encrypted.kgm");
-    const sourceBytes = new Uint8Array([1, 2, 3]);
+    const sourceBytes = new TextEncoder().encode(
+      'import { writeFileSync } from "node:fs";\n' +
+      'writeFileSync(process.argv[1].replace(/\\.kgm$/i, ".mp3"), "decoded-audio");\n',
+    );
     await writeFile(sourcePath, sourceBytes);
 
     const response = await app.fetch(

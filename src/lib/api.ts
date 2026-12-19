@@ -49,6 +49,10 @@ export const api = {
   updateTrack: (id: string, patch: Partial<Pick<Track,
     "title" | "artist" | "duration" | "volume" | "fadeInSeconds" | "analysis"
   >>) => request(`/api/tracks/${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
+  updateTrackOrder: (trackIds: string[]) => request<Track[]>("/api/tracks/order", {
+    method: "PUT",
+    body: JSON.stringify({ trackIds }),
+  }),
   deleteTrack: (id: string) => request(`/api/tracks/${id}`, { method: "DELETE" }),
   saveAnalysis: (id: string, duration: number, analysis: FadeAnalysis) =>
     request(`/api/tracks/${id}`, {
