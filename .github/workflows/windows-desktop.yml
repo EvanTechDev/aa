@@ -15,6 +15,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # SHA-256 repositories cannot always be fetched by a raw commit want.
+          # Resolve the branch or tag ref instead of the event's commit SHA.
+          ref: ${{ github.ref_name }}
 
       - name: Install Bun
         uses: oven-sh/setup-bun@v2
