@@ -30,6 +30,9 @@
       "../third_party": "third_party"
     },
     "windows": {
+      "webviewInstallMode": {
+        "type": "offlineInstaller"
+      },
       "nsis": {
         "installMode": "currentUser",
         "languages": ["SimpChinese"]

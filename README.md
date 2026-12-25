@@ -70,7 +70,7 @@ bun run desktop:build
 - 普通音频直接引用所选源路径，移除曲目不会删除源文件。KGM 只生成本次会话的解码缓存，原始 KGM 不修改。
 - 设置与会话缓存位于 `%LOCALAPPDATA%\com.shenglang.radio\library`，与浏览器开发版的 `data` 目录相互独立；会话缓存会在下次启动时清理。
 - 每次启动使用随机本地端口，不会占用浏览器版的 3000 端口。
-- Windows 10/11 需要 WebView2；大部分系统已预装，缺少时按安装器提示处理。
+- Windows 10/11 需要 WebView2。安装包内嵌微软 WebView2 离线安装器，目标电脑缺少运行库时无需联网即可安装；因此安装包体积约增加 127 MB。也可以从 [微软 WebView2 官方页面](https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/) 单独下载“常青独立安装程序”的 x64 版本。
 - 应用内首次启用声音仍需点击一次，这是 WebView 的自动播放限制。
 - 当前 Android 环境已验证 Windows Sidecar 可交叉编译，但最终 Tauri/Rust/NSIS 构建与安装必须在 GitHub Actions 或 Windows 上验收。
 
