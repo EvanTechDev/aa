@@ -5,7 +5,21 @@ import {
   type Settings,
   type Track,
 } from "@shared/types";
+import type { AudioFallbackReason } from "@shared/diagnostics";
+import {
+  createAudioDiagnosticReporter,
+  diagnosticFileName,
+  roundDiagnosticNumber,
+} from "@/lib/audio-diagnostics";
 import { createGainCurves, planEnvelope } from "@/lib/envelope";
+import {
+  AUDIO_WORKLET_FALLBACK_NOTICE,
+  createBroadcastDspSettings,
+  loadBroadcastDspNodeOrNull,
+  planShortTermAutomation,
+} from "@/lib/audio-enhancement";
+import type { BroadcastDspWorkletOutputMessage } from "@/worklets/broadcast-dsp";
+import { CONTROL_FADE_SECONDS } from "@/lib/control-fade";
 import { ENDING_ECHO, planEndingEcho } from "@/lib/ending-echo";
 import { planAutoGap } from "@/lib/transition";
 import { clamp } from "@/lib/utils";
@@ -45,16 +59,35 @@ const INITIAL_SNAPSHOT: PlayerSnapshot = {
   notice: null,
 };
 
+function diagnosticErrorMessage(error: unknown): string | undefined {
+  if (error === undefined) return undefined;
+  const message = error instanceof Error ? error.message : String(error);
+  return message.replace(/[\x00-\x1f\x7f]+/g, " ").trim().slice(0, 160) || undefined;
+}
+
 export function useBroadcastPlayer(
   queue: Track[],
   settings: Settings,
   analyze: (track: Track) => Promise<AnalysisResult>,
+  onPlayStarted?: (track: Track) => void | Promise<void>,
 ) {
+  const diagnosticsRef = useRef<ReturnType<typeof createAudioDiagnosticReporter> | null>(null);
+  diagnosticsRef.current ??= createAudioDiagnosticReporter();
+  const diagnostics = diagnosticsRef.current;
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const contextRef = useRef<AudioContext | null>(null);
   const toneFilterRef = useRef<BiquadFilterNode | null>(null);
+  const shortTermGainRef = useRef<GainNode | null>(null);
   const gainRef = useRef<GainNode | null>(null);
   const echoRef = useRef<EndingEchoGraph | null>(null);
+  const dspRef = useRef<AudioWorkletNode | null>(null);
+  const fallbackLimiterRef = useRef<DynamicsCompressorNode | null>(null);
+  const graphPromiseRef = useRef<Promise<void> | null>(null);
+  const fallbackNoticeRef = useRef<string | null>(null);
+  const workletFailureRef = useRef<{
+    reason: AudioFallbackReason;
+    message?: string;
+  } | null>(null);
   const currentTrackRef = useRef<Track | null>(null);
   const analysisRef = useRef<FadeAnalysis | null>(null);
   const queueRef = useRef(queue);
@@ -104,6 +137,129 @@ export function useBroadcastPlayer(
     filter.frequency.cancelScheduledValues(context.currentTime);
     filter.frequency.setValueAtTime(20000, context.currentTime);
   }, []);
+
+  const handleDspMessage = useCallback((event: MessageEvent<BroadcastDspWorkletOutputMessage>) => {
+    const message = event.data;
+    if (message?.type === "configured") {
+      if (!message.trackId) return;
+      const track = currentTrackRef.current?.id === message.trackId
+        ? currentTrackRef.current
+        : queueRef.current.find((item) => item.id === message.trackId);
+      diagnostics.report({
+        event: "audio.config",
+        trackId: message.trackId,
+        fileName: diagnosticFileName(track?.originalName ?? "unknown"),
+        audioEnhancementEnabled: message.audioEnhancementEnabled,
+        shortTermLeveling: message.shortTermLeveling,
+        busCompression: message.config.busCompression,
+        multiband: message.config.multiband,
+        deEsser: message.config.deEsser,
+        highPassHz: message.config.highPassHz,
+        widthGainDb: message.config.widthGainDb,
+        truePeakCeilingDbtp: message.config.truePeakCeilingDbtp,
+        latencySamples: message.latencySamples,
+        latencyMs: roundDiagnosticNumber(message.latencySamples * 1000 / message.sampleRate),
+        sampleRate: message.sampleRate,
+      });
+      return;
+    }
+    if (message?.type !== "metrics") return;
+    const track = message.trackId === null
+      ? null
+      : currentTrackRef.current?.id === message.trackId
+      ? currentTrackRef.current
+      : queueRef.current.find((item) => item.id === message.trackId);
+    const metrics = message.metrics;
+    diagnostics.report({
+      event: "dsp.metrics",
+      trackId: message.trackId,
+      ...(track ? { fileName: diagnosticFileName(track.originalName) } : {}),
+      reason: message.reason,
+      sampleRate: message.sampleRate,
+      frames: metrics.frames,
+      limiterGainReductionDb: roundDiagnosticNumber(metrics.limiterGainReductionDb),
+      limiterMaxGainReductionDb: roundDiagnosticNumber(metrics.limiterMaxGainReductionDb),
+      limiterActiveFrames: metrics.limiterActiveFrames,
+      busGainReductionDb: roundDiagnosticNumber(metrics.busGainReductionDb),
+      busMaxGainReductionDb: roundDiagnosticNumber(metrics.busMaxGainReductionDb),
+      busActiveFrames: metrics.busActiveFrames,
+      multibandGainReductionDb: roundDiagnosticNumber(metrics.multibandGainReductionDb),
+      multibandMaxGainReductionDb: roundDiagnosticNumber(metrics.multibandMaxGainReductionDb),
+      multibandActiveFrames: metrics.multibandActiveFrames,
+      deEsserGainReductionDb: roundDiagnosticNumber(metrics.deEsserGainReductionDb),
+      deEsserMaxGainReductionDb: roundDiagnosticNumber(metrics.deEsserMaxGainReductionDb),
+      deEsserActiveFrames: metrics.deEsserActiveFrames,
+      truePeakCeilingDbtp: metrics.truePeakCeilingDbtp,
+      outputPeakDbfs: roundDiagnosticNumber(metrics.outputPeakDbfs),
+      outputOverFullScaleFrames: metrics.outputOverFullScaleFrames,
+    });
+  }, [diagnostics]);
+
+  const configureDsp = useCallback(() => {
+    const dsp = dspRef.current;
+    if (!dsp) return;
+    const current = settingsRef.current;
+    dsp.port.postMessage({
+      type: "configure",
+      config: createBroadcastDspSettings(current, analysisRef.current),
+      trackId: currentTrackRef.current?.id ?? null,
+      audioEnhancementEnabled: current.audioEnhancementEnabled,
+      shortTermLeveling: current.shortTermLeveling,
+    });
+  }, []);
+
+  const resetDsp = useCallback(() => {
+    dspRef.current?.port.postMessage({ type: "reset" });
+  }, []);
+
+  const scheduleShortTermGain = useCallback(() => {
+    const audio = audioRef.current;
+    const context = contextRef.current;
+    const shortTermGain = shortTermGainRef.current;
+    const track = currentTrackRef.current;
+    if (!context || !shortTermGain) return;
+    const now = context.currentTime;
+    shortTermGain.gain.cancelScheduledValues(now);
+    if (!audio || !track) {
+      shortTermGain.gain.setValueAtTime(1, now);
+      return;
+    }
+
+    const currentTime = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+    const duration = Number.isFinite(audio.duration) ? audio.duration : track.duration ?? 0;
+    const analyzedEnd = analysisRef.current?.effectiveEnd ?? 0;
+    const effectiveEnd = analyzedEnd > currentTime ? analyzedEnd : duration;
+    const points = planShortTermAutomation({
+      settings: settingsRef.current,
+      envelope: analysisRef.current?.shortTermGain,
+      currentTime,
+      effectiveEnd,
+    });
+    points.forEach((point, index) => {
+      const at = now + Math.max(0, point.trackTime - currentTime);
+      if (index === 0) {
+        shortTermGain.gain.setValueAtTime(point.gain, at);
+      } else {
+        shortTermGain.gain.linearRampToValueAtTime(point.gain, at);
+      }
+    });
+    let minimumGain = Number.POSITIVE_INFINITY;
+    let maximumGain = Number.NEGATIVE_INFINITY;
+    for (const point of points) {
+      minimumGain = Math.min(minimumGain, point.gain);
+      maximumGain = Math.max(maximumGain, point.gain);
+    }
+    diagnostics.report({
+      event: "audio.shortTermGain",
+      trackId: track.id,
+      fileName: diagnosticFileName(track.originalName),
+      points: points.length,
+      minGainDb: roundDiagnosticNumber(20 * Math.log10(minimumGain)),
+      maxGainDb: roundDiagnosticNumber(20 * Math.log10(maximumGain)),
+      startTrackTime: roundDiagnosticNumber(points[0]?.trackTime ?? currentTime),
+      endTrackTime: roundDiagnosticNumber(points.at(-1)?.trackTime ?? currentTime),
+    });
+  }, [diagnostics]);
 
   const silenceEcho = useCallback(() => {
     const context = contextRef.current;
@@ -170,6 +326,8 @@ export function useBroadcastPlayer(
     const track = currentTrackRef.current;
     if (!audio || !context || !toneFilter || !gain || !track || audio.paused) return;
 
+    configureDsp();
+    scheduleShortTermGain();
     clearTimer(endTimerRef);
     const now = context.currentTime;
     const duration = Number.isFinite(audio.duration) ? audio.duration : track.duration ?? 0;
@@ -233,7 +391,7 @@ export function useBroadcastPlayer(
       () => finishTrackRef.current(),
       echoPlan.finishAt * 1000 + 80,
     );
-  }, [clearTimer, resetEcho, targetVolume]);
+  }, [clearTimer, configureDsp, resetEcho, scheduleShortTermGain, targetVolume]);
 
   scheduleEnvelopeRef.current = scheduleEnvelope;
 
@@ -284,63 +442,146 @@ export function useBroadcastPlayer(
   finishTrackRef.current = finishTrack;
 
   const ensureGraph = useCallback(async () => {
-    const audio = audioRef.current;
-    if (!audio) throw new Error("播放器尚未准备好");
-    if (!contextRef.current) {
-      const context = new AudioContext();
-      const source = context.createMediaElementSource(audio);
-      const toneFilter = context.createBiquadFilter();
-      const gain = context.createGain();
-      const limiter = context.createDynamicsCompressor();
-      toneFilter.type = "lowpass";
-      toneFilter.frequency.value = 20000;
-      toneFilter.Q.value = 0.2;
-      limiter.threshold.value = -1;
-      limiter.knee.value = 0;
-      limiter.ratio.value = 20;
-      limiter.attack.value = 0.001;
-      limiter.release.value = 0.12;
-      source.connect(toneFilter);
-      toneFilter.connect(gain);
-      gain.connect(limiter);
-      limiter.connect(context.destination);
+    if (graphPromiseRef.current) return graphPromiseRef.current;
+    const task = (async () => {
+      const audio = audioRef.current;
+      if (!audio) throw new Error("播放器尚未准备好");
+      let context = contextRef.current;
+      if (!context) {
+        context = new AudioContext();
+        const source = context.createMediaElementSource(audio);
+        const toneFilter = context.createBiquadFilter();
+        const shortTermGain = context.createGain();
+        const gain = context.createGain();
+        toneFilter.type = "lowpass";
+        toneFilter.frequency.value = 20000;
+        toneFilter.Q.value = 0.2;
+        shortTermGain.gain.value = 1;
+        source.connect(toneFilter);
+        toneFilter.connect(shortTermGain);
+        shortTermGain.connect(gain);
 
-      const echoInput = context.createGain();
-      const echoOutput = context.createGain();
-      const delay = context.createDelay(1);
-      const feedback = context.createGain();
-      const damping = context.createBiquadFilter();
-      const wet = context.createGain();
-      echoInput.gain.value = 0;
-      echoOutput.gain.value = 0;
-      feedback.gain.value = 0;
-      delay.delayTime.value = ENDING_ECHO.delaySeconds;
-      damping.type = "lowpass";
-      damping.frequency.value = ENDING_ECHO.dampingHz;
-      damping.Q.value = 0.2;
-      wet.gain.value = ENDING_ECHO.wetGain;
-      gain.connect(echoInput);
-      echoInput.connect(delay);
-      delay.connect(wet);
-      wet.connect(echoOutput);
-      echoOutput.connect(limiter);
-      delay.connect(damping);
-      damping.connect(feedback);
-      feedback.connect(delay);
+        const echoInput = context.createGain();
+        const echoOutput = context.createGain();
+        const delay = context.createDelay(1);
+        const feedback = context.createGain();
+        const damping = context.createBiquadFilter();
+        const wet = context.createGain();
+        echoInput.gain.value = 0;
+        echoOutput.gain.value = 0;
+        feedback.gain.value = 0;
+        delay.delayTime.value = ENDING_ECHO.delaySeconds;
+        damping.type = "lowpass";
+        damping.frequency.value = ENDING_ECHO.dampingHz;
+        damping.Q.value = 0.2;
+        wet.gain.value = ENDING_ECHO.wetGain;
+        gain.connect(echoInput);
+        echoInput.connect(delay);
+        delay.connect(wet);
+        wet.connect(echoOutput);
+        delay.connect(damping);
+        damping.connect(feedback);
+        feedback.connect(delay);
 
-      contextRef.current = context;
-      toneFilterRef.current = toneFilter;
-      gainRef.current = gain;
-      echoRef.current = { input: echoInput, output: echoOutput, feedback };
+        contextRef.current = context;
+        toneFilterRef.current = toneFilter;
+        shortTermGainRef.current = shortTermGain;
+        gainRef.current = gain;
+        echoRef.current = { input: echoInput, output: echoOutput, feedback };
+      }
+
+      const gain = gainRef.current;
+      const echo = echoRef.current;
+      if (!gain || !echo) throw new Error("音频图初始化失败");
+      // Start the gesture-gated resume before awaiting the Worklet module.
+      if (context.state === "suspended") await context.resume();
+      if (!dspRef.current && !fallbackLimiterRef.current) {
+        const worklet = await loadBroadcastDspNodeOrNull(context, (reason, error) => {
+          workletFailureRef.current = {
+            reason,
+            ...(diagnosticErrorMessage(error)
+              ? { message: diagnosticErrorMessage(error) }
+              : {}),
+          };
+        });
+        if (worklet) {
+          try {
+            worklet.port.onmessage = handleDspMessage;
+            gain.connect(worklet);
+            echo.output.connect(worklet);
+            worklet.connect(context.destination);
+            dspRef.current = worklet;
+            workletFailureRef.current = null;
+            diagnostics.report({ event: "audio.worklet", sampleRate: context.sampleRate });
+            configureDsp();
+            resetDsp();
+          } catch (error) {
+            workletFailureRef.current = {
+              reason: "worklet-connection-failed",
+              ...(diagnosticErrorMessage(error)
+                ? { message: diagnosticErrorMessage(error) }
+                : {}),
+            };
+            try { gain.disconnect(worklet); } catch { /* The connection may not exist. */ }
+            try { echo.output.disconnect(worklet); } catch { /* The connection may not exist. */ }
+            try { worklet.disconnect(); } catch { /* The connection may not exist. */ }
+            dspRef.current = null;
+          }
+        }
+        if (!dspRef.current) {
+          const limiter = context.createDynamicsCompressor();
+          limiter.threshold.value = -1;
+          limiter.knee.value = 0;
+          limiter.ratio.value = 20;
+          limiter.attack.value = 0.001;
+          limiter.release.value = 0.12;
+          gain.connect(limiter);
+          echo.output.connect(limiter);
+          limiter.connect(context.destination);
+          fallbackLimiterRef.current = limiter;
+          fallbackNoticeRef.current = AUDIO_WORKLET_FALLBACK_NOTICE;
+          const existingNotice = snapshotRef.current.notice;
+          update({
+            notice: existingNotice && existingNotice !== AUDIO_WORKLET_FALLBACK_NOTICE
+              ? `${AUDIO_WORKLET_FALLBACK_NOTICE}；${existingNotice}`
+              : AUDIO_WORKLET_FALLBACK_NOTICE,
+          });
+          const failure = workletFailureRef.current;
+          diagnostics.report({
+            event: "audio.fallback",
+            reason: failure?.reason ?? "worklet-unavailable",
+            ...(failure?.message ? { message: failure.message } : {}),
+            sampleRate: context.sampleRate,
+          });
+        }
+      }
+      if (context.state === "suspended") await context.resume();
+      diagnostics.report({
+        event: "audio.graph",
+        state: context.state,
+        sampleRate: context.sampleRate,
+        baseLatency: Number.isFinite(context.baseLatency)
+          ? roundDiagnosticNumber(context.baseLatency, 6)
+          : null,
+        outputLatency: Number.isFinite(context.outputLatency)
+          ? roundDiagnosticNumber(context.outputLatency, 6)
+          : null,
+      });
+    })();
+    graphPromiseRef.current = task;
+    try {
+      await task;
+    } finally {
+      if (graphPromiseRef.current === task) graphPromiseRef.current = null;
     }
-    if (contextRef.current.state === "suspended") await contextRef.current.resume();
-  }, []);
+  }, [configureDsp, diagnostics, handleDspMessage, resetDsp, update]);
 
   const playTrack = useCallback(async (track: Track) => {
     const generation = ++generationRef.current;
     clearPlaybackTimers();
     endingRef.current = false;
     audioRef.current?.pause();
+    resetDsp();
     silenceEcho();
     const previousContext = contextRef.current;
     const previousGain = gainRef.current;
@@ -357,7 +598,7 @@ export function useBroadcastPlayer(
       duration: track.duration ?? 0,
       gapRemaining: 0,
       error: null,
-      notice: null,
+      notice: fallbackNoticeRef.current,
     });
 
     try {
@@ -385,17 +626,25 @@ export function useBroadcastPlayer(
               truePeakDbtp: null,
               loudnessRange: null,
               loudnessGainDb: 0,
+              audioLogoStart: null,
+              audioLogoEnd: null,
               reason: "fallback",
               analyzedAt: new Date().toISOString(),
               algorithm: ADAPTIVE_ANALYSIS_ALGORITHM,
             },
           };
-          update({ notice: "智能分析不可用，本次使用 4 秒平滑安全收尾" });
+          const analysisNotice = "智能分析不可用，本次使用 4 秒平滑安全收尾";
+          update({
+            notice: fallbackNoticeRef.current
+              ? `${fallbackNoticeRef.current}；${analysisNotice}`
+              : analysisNotice,
+          });
         }
       }
       if (generation !== generationRef.current) return;
       currentTrackRef.current = { ...track, duration: result.duration, analysis: result.analysis };
       analysisRef.current = result.analysis;
+      configureDsp();
       update({ duration: result.duration });
 
       const audio = audioRef.current;
@@ -415,6 +664,7 @@ export function useBroadcastPlayer(
         audio.pause();
         return;
       }
+      void onPlayStarted?.(currentTrackRef.current ?? track);
       update({ status: "playing", enabled: true, duration: audio.duration || result.duration });
       scheduleEnvelope(false);
     } catch (cause) {
@@ -422,7 +672,7 @@ export function useBroadcastPlayer(
       const message = cause instanceof Error ? cause.message : "音频播放失败";
       update({ error: message, status: "idle" });
     }
-  }, [analyze, clearPlaybackTimers, ensureGraph, resetTone, scheduleEnvelope, silenceEcho, update]);
+  }, [analyze, clearPlaybackTimers, configureDsp, ensureGraph, onPlayStarted, resetDsp, resetTone, scheduleEnvelope, silenceEcho, update]);
 
   playTrackRef.current = playTrack;
 
@@ -457,12 +707,39 @@ export function useBroadcastPlayer(
 
   const pause = useCallback(() => {
     clearTimer(endTimerRef);
-    audioRef.current?.pause();
-    silenceEcho();
+    clearTimer(actionTimerRef);
+    const audio = audioRef.current;
+    const context = contextRef.current;
+    const gain = gainRef.current;
+    if (!audio || audio.paused) {
+      silenceEcho();
+      update({ status: "paused" });
+      return;
+    }
+    if (!context || !gain) {
+      audio.pause();
+      silenceEcho();
+      update({ status: "paused" });
+      return;
+    }
+    const now = context.currentTime;
+    const startGain = gain.gain.value;
+    gain.gain.cancelScheduledValues(now);
+    gain.gain.setValueAtTime(startGain, now);
+    gain.gain.linearRampToValueAtTime(0, now + CONTROL_FADE_SECONDS);
+    fadeEcho(CONTROL_FADE_SECONDS);
     update({ status: "paused" });
-  }, [clearTimer, silenceEcho, update]);
+    const generation = generationRef.current;
+    actionTimerRef.current = setTimeout(() => {
+      if (generation !== generationRef.current) return;
+      audio.pause();
+      silenceEcho();
+      actionTimerRef.current = null;
+    }, CONTROL_FADE_SECONDS * 1000);
+  }, [clearTimer, fadeEcho, silenceEcho, update]);
 
   const resume = useCallback(async () => {
+    clearTimer(actionTimerRef);
     try {
       await ensureGraph();
       const audio = audioRef.current;
@@ -473,21 +750,29 @@ export function useBroadcastPlayer(
     } catch (cause) {
       update({ error: cause instanceof Error ? cause.message : "恢复播放失败" });
     }
-  }, [ensureGraph, scheduleEnvelope, update]);
+  }, [clearTimer, ensureGraph, scheduleEnvelope, update]);
 
   const seek = useCallback((time: number) => {
     const audio = audioRef.current;
-    if (!audio || !currentTrackRef.current) return;
+    const track = currentTrackRef.current;
+    if (!audio || !track) return;
     const end = analysisRef.current?.effectiveEnd || audio.duration || 0;
     audio.currentTime = clamp(time, 0, Math.max(0, end - 0.05));
+    resetDsp();
+    diagnostics.report({
+      event: "audio.seek",
+      trackId: track.id,
+      time: roundDiagnosticNumber(audio.currentTime),
+    });
     update({ currentTime: audio.currentTime });
     resetTone();
     if (!audio.paused) {
       scheduleEnvelope(true);
     } else {
+      scheduleShortTermGain();
       silenceEcho();
     }
-  }, [resetTone, scheduleEnvelope, silenceEcho, update]);
+  }, [diagnostics, resetDsp, resetTone, scheduleEnvelope, scheduleShortTermGain, silenceEcho, update]);
 
   const stop = useCallback(() => {
     const generation = ++generationRef.current;
@@ -560,17 +845,27 @@ export function useBroadcastPlayer(
           || current.analysis !== analysis;
         currentTrackRef.current = { ...fresh, analysis };
         analysisRef.current = analysis;
-        if (envelopeChanged && snapshotRef.current.status === "playing") {
-          scheduleEnvelopeRef.current(true);
+        if (envelopeChanged) {
+          configureDsp();
+          if (snapshotRef.current.status === "playing") {
+            scheduleEnvelopeRef.current(true);
+          } else {
+            scheduleShortTermGain();
+          }
         }
       }
     }
-  }, [queue]);
+  }, [configureDsp, queue, scheduleShortTermGain]);
 
   useEffect(() => {
     settingsRef.current = settings;
-    if (snapshotRef.current.status === "playing") scheduleEnvelopeRef.current(true);
-  }, [settings]);
+    configureDsp();
+    if (snapshotRef.current.status === "playing") {
+      scheduleEnvelopeRef.current(true);
+    } else {
+      scheduleShortTermGain();
+    }
+  }, [configureDsp, scheduleShortTermGain, settings]);
 
   useEffect(() => {
     const audio = new Audio();

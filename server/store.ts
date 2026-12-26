@@ -8,8 +8,6 @@ export function createDefaultState(): AppState {
   return {
     version: 1,
     tracks: [],
-    playlists: [],
-    schedules: [],
     settings: { ...DEFAULT_SETTINGS },
   };
 }
@@ -24,8 +22,6 @@ function parseState(input: string): AppState {
   if (
     state.version !== 1 ||
     !Array.isArray(state.tracks) ||
-    !Array.isArray(state.playlists) ||
-    !Array.isArray(state.schedules) ||
     typeof state.settings !== "object" ||
     state.settings === null ||
     Array.isArray(state.settings)
@@ -33,14 +29,21 @@ function parseState(input: string): AppState {
     throw new Error("Invalid or unsupported state file");
   }
 
+  const {
+    activePlaylistId: _activePlaylistId,
+    schedulingEnabled: _schedulingEnabled,
+    ...savedSettings
+  } = state.settings as Partial<Settings> & {
+    activePlaylistId?: unknown;
+    schedulingEnabled?: unknown;
+  };
+
   return {
     version: 1,
     tracks: state.tracks as AppState["tracks"],
-    playlists: state.playlists as AppState["playlists"],
-    schedules: state.schedules as AppState["schedules"],
     settings: {
       ...DEFAULT_SETTINGS,
-      ...(state.settings as Partial<Settings>),
+      ...savedSettings,
     },
   };
 }
@@ -60,9 +63,6 @@ export class StateStore {
       ? {
           ...state,
           tracks: [],
-          playlists: [],
-          schedules: [],
-          settings: { ...state.settings, activePlaylistId: "all" },
         }
       : state;
   }
@@ -114,9 +114,6 @@ export class StateStore {
       ? {
           ...state,
           tracks: [],
-          playlists: [],
-          schedules: [],
-          settings: { ...state.settings, activePlaylistId: "all" },
         }
       : state;
     const temporaryPath = join(this.dataDir, `.state-${randomUUID()}.tmp`);

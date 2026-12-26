@@ -17,6 +17,7 @@ export const DECODED_AUDIO_EXTENSIONS = [
 
 export const SUPPORTED_EXTENSIONS = new Set<string>([
   ...DECODED_AUDIO_EXTENSIONS,
+  ".mp4",
   ".kgm",
 ]);
 
@@ -26,6 +27,7 @@ export const AUDIO_MIME_TYPES: Readonly<Record<string, string>> = {
   ".ogg": "audio/ogg",
   ".flac": "audio/flac",
   ".m4a": "audio/mp4",
+  ".mp4": "video/mp4",
   ".aac": "audio/aac",
   ".opus": "audio/opus",
 };
@@ -34,7 +36,12 @@ export const DEFAULT_SETTINGS: Readonly<Settings> = {
   globalVolume: 0.8,
   fadeInSeconds: 3,
   gapSeconds: 3,
+  audioEnhancementEnabled: true,
+  shortTermLeveling: false,
+  busCompression: false,
+  multibandDynamics: false,
+  deEsser: false,
+  subsonicHighPass: false,
+  stereoWidth: false,
   mode: "loop",
-  activePlaylistId: "all",
-  schedulingEnabled: true,
 };

@@ -22,7 +22,6 @@ export function errorResponse(error: unknown): Response {
     );
   }
 
-  console.error(error);
   return Response.json({ error: "Internal server error" }, { status: 500 });
 }
 

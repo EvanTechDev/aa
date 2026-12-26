@@ -7,9 +7,18 @@ const capability = await Bun.file(new URL("./default.json", import.meta.url)).js
 };
 
 describe("桌面本机网页权限", () => {
-  test("允许随机本机端口使用原生文件选择器，不扩大其他权限", () => {
+  test("覆盖已验证的回环地址和随机端口，明确允许原生文件选择器", () => {
     expect(capability.windows).toEqual(["main"]);
-    expect(capability.remote?.urls).toEqual(["http://127.0.0.1:*"]);
-    expect(capability.permissions).toEqual(["core:default", "dialog:allow-open"]);
+    expect(capability.remote?.urls).toEqual([
+      "http://127.0.0.1",
+      "http://127.0.0.1:*",
+      "http://localhost",
+      "http://localhost:*",
+    ]);
+    expect(capability.permissions).toEqual([
+      "core:default",
+      "dialog:default",
+      "dialog:allow-open",
+    ]);
   });
 });

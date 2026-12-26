@@ -1,9 +1,14 @@
 import { clamp } from "./utils";
+import { measureTruePeak } from "./true-peak";
 
 const TARGET_LUFS = -16;
 const PEAK_CEILING_DBTP = -1;
 const MAX_BOOST_DB = 4;
+export const MAX_LOUDNESS_BOOST_GAIN = 10 ** (MAX_BOOST_DB / 20);
 const MAX_CUT_DB = -18;
+const MOMENTARY_WINDOW_SECONDS = 0.4;
+const SHORT_TERM_WINDOW_SECONDS = 3;
+const WINDOWED_LOUDNESS_HOP_SECONDS = 0.1;
 
 interface FilterCoefficients {
   b0: number;
@@ -105,6 +110,42 @@ function loudnessOf(power: number) {
   return -0.691 + 10 * Math.log10(Math.max(1e-12, power));
 }
 
+export interface LoudnessWindowMeasurement {
+  startSeconds: number;
+  endSeconds: number;
+  /** Ungated window loudness; null represents digital silence. */
+  loudnessLufs: number | null;
+}
+
+function measureLoudnessWindows(
+  channels: Float32Array[],
+  sampleRate: number,
+  windowSeconds: number,
+): LoudnessWindowMeasurement[] {
+  const length = channels[0]?.length ?? 0;
+  if (length === 0 || !Number.isFinite(sampleRate) || sampleRate <= 0) return [];
+  const windowSize = Math.max(1, Math.round(sampleRate * windowSeconds));
+  const hopSize = Math.max(1, Math.round(sampleRate * WINDOWED_LOUDNESS_HOP_SECONDS));
+  const filtered = channels.map((channel) => kFilter(channel, sampleRate));
+  const powers = blockPowers(filtered, length, windowSize, hopSize);
+  const { starts, size } = windowStarts(length, windowSize, hopSize);
+  return starts.map((start, index) => ({
+    startSeconds: start / sampleRate,
+    endSeconds: (start + size) / sampleRate,
+    loudnessLufs: powers[index] > 0 ? loudnessOf(powers[index]) : null,
+  }));
+}
+
+/** Ungated 400 ms momentary loudness, sampled every 100 ms. */
+export function measureMomentaryLoudness(channels: Float32Array[], sampleRate: number) {
+  return measureLoudnessWindows(channels, sampleRate, MOMENTARY_WINDOW_SECONDS);
+}
+
+/** Ungated 3 s short-term loudness, sampled every 100 ms for LRA/EBU Mode use. */
+export function measureShortTermLoudness(channels: Float32Array[], sampleRate: number) {
+  return measureLoudnessWindows(channels, sampleRate, SHORT_TERM_WINDOW_SECONDS);
+}
+
 function integratedLoudness(powers: Float64Array): number | null {
   const absolute = Array.from(powers, (power, index) => ({ power, index }))
     .filter((item) => loudnessOf(item.power) > -70);
@@ -134,42 +175,6 @@ function loudnessRange(powers: Float64Array): number | null {
   return Math.max(0, percentile(gated, 0.95) - percentile(gated, 0.1));
 }
 
-function cubic(p0: number, p1: number, p2: number, p3: number, position: number) {
-  const p2Squared = position * position;
-  const p3Cubed = p2Squared * position;
-  return 0.5 * (
-    2 * p1
-    + (-p0 + p2) * position
-    + (2 * p0 - 5 * p1 + 4 * p2 - p3) * p2Squared
-    + (-p0 + 3 * p1 - 3 * p2 + p3) * p3Cubed
-  );
-}
-
-function estimateInterSamplePeak(channels: Float32Array[], length: number) {
-  let samplePeak = 0;
-  for (const channel of channels) {
-    for (let index = 0; index < length; index += 1) {
-      samplePeak = Math.max(samplePeak, Math.abs(channel[index]));
-    }
-  }
-  if (samplePeak === 0) return 0;
-  let peak = samplePeak;
-  const candidateThreshold = Math.max(0.01, samplePeak * 0.25);
-  for (const channel of channels) {
-    for (let index = 1; index < length - 2; index += 1) {
-      if (Math.abs(channel[index]) < candidateThreshold) continue;
-      const p0 = channel[index - 1];
-      const p1 = channel[index];
-      const p2 = channel[index + 1];
-      const p3 = channel[index + 2];
-      for (const phase of [0.25, 0.5, 0.75]) {
-        peak = Math.max(peak, Math.abs(cubic(p0, p1, p2, p3, phase)));
-      }
-    }
-  }
-  return peak;
-}
-
 export function calculateLoudnessGain(
   integratedLufs: number | null,
   truePeakDbtp: number | null,
@@ -184,7 +189,7 @@ export function calculateLoudnessGain(
 
 export function measureLoudness(channels: Float32Array[], sampleRate: number) {
   const length = channels[0]?.length ?? 0;
-  if (length === 0 || sampleRate <= 0) {
+  if (length === 0 || !Number.isFinite(sampleRate) || sampleRate <= 0) {
     return {
       integratedLufs: null,
       truePeakDbtp: null,
@@ -196,17 +201,16 @@ export function measureLoudness(channels: Float32Array[], sampleRate: number) {
   const integrated = integratedLoudness(blockPowers(
     filtered,
     length,
-    Math.round(sampleRate * 0.4),
-    Math.round(sampleRate * 0.1),
+    Math.round(sampleRate * MOMENTARY_WINDOW_SECONDS),
+    Math.max(1, Math.round(sampleRate * WINDOWED_LOUDNESS_HOP_SECONDS)),
   ));
   const range = loudnessRange(blockPowers(
     filtered,
     length,
-    Math.round(sampleRate * 3),
-    Math.round(sampleRate),
+    Math.round(sampleRate * SHORT_TERM_WINDOW_SECONDS),
+    Math.max(1, Math.round(sampleRate * WINDOWED_LOUDNESS_HOP_SECONDS)),
   ));
-  const peak = estimateInterSamplePeak(channels, length);
-  const truePeak = peak > 0 ? 20 * Math.log10(peak) : null;
+  const truePeak = measureTruePeak(channels).truePeakDbtp;
   return {
     integratedLufs: integrated,
     truePeakDbtp: truePeak,

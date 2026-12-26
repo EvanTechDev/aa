@@ -1,5 +1,6 @@
+import { DEFAULT_SETTINGS } from "./constants.ts";
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Track } from "../shared/types.ts";
 import { createDefaultState, StateStore } from "./store.ts";
@@ -42,17 +43,62 @@ describe("StateStore", () => {
     expect(createDefaultState()).toEqual({
       version: 1,
       tracks: [],
-      playlists: [],
-      schedules: [],
       settings: {
-        globalVolume: 0.8,
-        fadeInSeconds: 3,
-        gapSeconds: 3,
-        mode: "loop",
-        activePlaylistId: "all",
-        schedulingEnabled: true,
+        ...DEFAULT_SETTINGS,
       },
     });
+  });
+
+  test("migrates legacy playlist and schedule state", async () => {
+    const root = await mkdtemp(join(import.meta.dir, ".tmp-store-"));
+    temporaryDirectories.push(root);
+    const dataDir = join(root, "data");
+    await mkdir(dataDir, { recursive: true });
+    await writeFile(
+      join(dataDir, "state.json"),
+      JSON.stringify({
+        version: 1,
+        tracks: [makeTrack("legacy-track")],
+        playlists: [{
+          id: "legacy-playlist",
+          name: "Legacy",
+          trackIds: ["legacy-track"],
+          createdAt: new Date(0).toISOString(),
+        }],
+        schedules: [{
+          id: "legacy-schedule",
+          name: "Legacy schedule",
+          playlistId: "legacy-playlist",
+          days: [1],
+          start: "08:00",
+          end: "09:00",
+          enabled: true,
+        }],
+        settings: {
+          globalVolume: 0.3,
+          mode: "sequence",
+          activePlaylistId: "legacy-playlist",
+          schedulingEnabled: false,
+        },
+      }),
+    );
+
+    const store = await StateStore.open(dataDir);
+    expect(store.snapshot()).toEqual({
+      version: 1,
+      tracks: [makeTrack("legacy-track")],
+      settings: {
+        ...DEFAULT_SETTINGS,
+        globalVolume: 0.3,
+        mode: "sequence",
+      },
+    });
+
+    await store.update((state) => {
+      state.settings.gapSeconds = 4;
+    });
+    const persisted = JSON.parse(await readFile(join(dataDir, "state.json"), "utf8"));
+    expect(persisted).toEqual(store.snapshot());
   });
 
   test("persists mutations and reloads them", async () => {
@@ -93,41 +139,20 @@ describe("StateStore", () => {
 
     await store.update((state) => {
       state.tracks.push(makeTrack("session-track"));
-      state.playlists.push({
-        id: "session-playlist",
-        name: "Session",
-        trackIds: ["session-track"],
-        createdAt: new Date(0).toISOString(),
-      });
-      state.schedules.push({
-        id: "session-schedule",
-        name: "Session schedule",
-        playlistId: "session-playlist",
-        days: [1],
-        start: "08:00",
-        end: "09:00",
-        enabled: true,
-      });
       state.settings.globalVolume = 0.15;
       state.settings.mode = "sequence";
-      state.settings.activePlaylistId = "session-playlist";
     });
 
     expect(store.snapshot().tracks).toHaveLength(1);
-    expect(store.snapshot().settings.activePlaylistId).toBe("session-playlist");
     const persisted = JSON.parse(await readFile(join(dataDir, "state.json"), "utf8"));
     expect(persisted.tracks).toEqual([]);
-    expect(persisted.playlists).toEqual([]);
-    expect(persisted.schedules).toEqual([]);
-    expect(persisted.settings.activePlaylistId).toBe("all");
+    expect(persisted.settings.globalVolume).toBe(0.15);
+    expect(persisted.settings.mode).toBe("sequence");
 
     const reloaded = await StateStore.open(dataDir, true);
     expect(reloaded.snapshot().tracks).toEqual([]);
-    expect(reloaded.snapshot().playlists).toEqual([]);
-    expect(reloaded.snapshot().schedules).toEqual([]);
     expect(reloaded.snapshot().settings.globalVolume).toBe(0.15);
     expect(reloaded.snapshot().settings.mode).toBe("sequence");
-    expect(reloaded.snapshot().settings.activePlaylistId).toBe("all");
   });
 
   test("session-only open immediately erases stale library metadata", async () => {
@@ -143,8 +168,6 @@ describe("StateStore", () => {
     expect(session.snapshot().settings.globalVolume).toBe(0.42);
     const persisted = JSON.parse(await readFile(join(dataDir, "state.json"), "utf8"));
     expect(persisted.tracks).toEqual([]);
-    expect(persisted.playlists).toEqual([]);
-    expect(persisted.schedules).toEqual([]);
     expect(persisted.settings.globalVolume).toBe(0.42);
   });
 

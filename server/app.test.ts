@@ -1,20 +1,19 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type {
-  AppState,
-  ImportResult,
-  Playlist,
-  Schedule,
-  Track,
-} from "../shared/types.ts";
+import type { HistoryDuplicateMatch, PlayHistoryEntry } from "../shared/history.ts";
+import type { AppState, ImportResult, Track } from "../shared/types.ts";
 import { createApplication, type Application } from "./app.ts";
+import { createLogger, type Logger } from "./logger.ts";
 
 const temporaryDirectories: string[] = [];
+const silentLogger = createLogger({ level: "silent" });
 
 async function makeApplication(options: {
   sessionLibrary?: boolean;
   decoderPath?: string;
+  logger?: Logger;
 } = {}): Promise<{
   root: string;
   app: Application;
@@ -27,12 +26,17 @@ async function makeApplication(options: {
     toolsDir: join(root, "tools"),
     decoderPath: options.decoderPath ?? "",
     sessionLibrary: options.sessionLibrary,
+    logger: options.logger ?? silentLogger,
   });
   return { root, app };
 }
 
 function request(path: string, init?: RequestInit): Request {
   return new Request(`http://radio.test${path}`, init);
+}
+
+function sha256(bytes: Uint8Array | string): string {
+  return createHash("sha256").update(bytes).digest("hex");
 }
 
 function jsonRequest(method: string, body: unknown): RequestInit {
@@ -67,8 +71,8 @@ describe("HTTP API", () => {
     const stateResponse = await app.fetch(request("/api/state"));
     expect(stateResponse.status).toBe(200);
     const state = await stateResponse.json() as AppState;
+    expect(state.tracks).toEqual([]);
     expect(state.settings.globalVolume).toBe(0.8);
-    expect(state.settings.activePlaylistId).toBe("all");
 
     const updatedResponse = await app.fetch(
       request(
@@ -78,7 +82,6 @@ describe("HTTP API", () => {
           fadeInSeconds: 2,
           gapSeconds: 1,
           mode: "sequence",
-          schedulingEnabled: false,
         }),
       ),
     );
@@ -140,9 +143,14 @@ describe("HTTP API", () => {
     expect(track.originalName).toBe("Artist - Song.mp3");
     expect(track.storedName).not.toBe(track.originalName);
     expect(track.format).toBe("mp3");
+    expect(track.contentHash).toBe(sha256(new Uint8Array([0, 1, 2, 3, 4, 5])));
 
     const stored = await readFile(join(root, "data", "music", track.storedName));
     expect([...stored]).toEqual([0, 1, 2, 3, 4, 5]);
+    const persisted = JSON.parse(
+      await readFile(join(root, "data", "state.json"), "utf8"),
+    ) as AppState;
+    expect(persisted.tracks[0].contentHash).toBe(track.contentHash);
 
     const fullResponse = await app.fetch(request(`/api/media/${track.id}`));
     expect(fullResponse.status).toBe(200);
@@ -191,6 +199,55 @@ describe("HTTP API", () => {
     const patched = await patchResponse.json() as Track;
     expect(patched.title).toBe("Edited");
     expect(patched.analysis?.fadeOutSeconds).toBe(3);
+  });
+
+  test("imports MP4 uploads with normalized metadata and serves video ranges", async () => {
+    const { root, app } = await makeApplication();
+    const bytes = new Uint8Array([
+      0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d,
+    ]);
+    const result = await upload(app, "Artist - Clip.MP4", bytes);
+    expect(result.errors).toEqual([]);
+    expect(result.imported).toHaveLength(1);
+    const track = result.imported[0];
+    expect(track.title).toBe("Clip");
+    expect(track.artist).toBe("Artist");
+    expect(track.originalName).toBe("Artist - Clip.MP4");
+    expect(track.storedName.endsWith(".mp4")).toBe(true);
+    expect(track.format).toBe("mp4");
+    expect(track.size).toBe(bytes.length);
+    expect([...await readFile(join(root, "data", "music", track.storedName))]).toEqual([...bytes]);
+
+    const response = await app.fetch(
+      request(`/api/media/${track.id}`, { headers: { Range: "bytes=4-7" } }),
+    );
+    expect(response.status).toBe(206);
+    expect(response.headers.get("content-type")).toBe("video/mp4");
+    expect(response.headers.get("content-range")).toBe(`bytes 4-7/${bytes.length}`);
+    expect(response.headers.get("content-length")).toBe("4");
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes.slice(4, 8));
+  });
+
+  test("imports uppercase MP4 paths by reference", async () => {
+    const { root, app } = await makeApplication({ sessionLibrary: true });
+    const sourcePath = join(root, "Artist - Direct.MP4");
+    const bytes = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]);
+    await writeFile(sourcePath, bytes);
+
+    const response = await app.fetch(
+      request("/api/import/paths", jsonRequest("POST", { paths: [sourcePath] })),
+    );
+    expect(response.status).toBe(200);
+    const result = await response.json() as ImportResult;
+    expect(result.errors).toEqual([]);
+    expect(result.imported).toHaveLength(1);
+    expect(result.imported[0].format).toBe("mp4");
+    expect(result.imported[0].source).toBe("local");
+    expect(result.imported[0].sourcePath).toBe(sourcePath);
+    expect(result.imported[0].storedName).toBe("Artist - Direct.MP4");
+    expect(result.imported[0].contentHash).toBe(sha256(bytes));
+    expect(await readdir(join(root, "data", "music"))).toEqual([]);
+    expect([...await readFile(sourcePath)]).toEqual([...bytes]);
   });
 
   test("reorders all tracks without changing track metadata", async () => {
@@ -310,30 +367,11 @@ describe("HTTP API", () => {
     const imported = await (await app.fetch(
       request("/api/import/paths", jsonRequest("POST", { paths: [sourcePath] })),
     )).json() as ImportResult;
-    const track = imported.imported[0];
-    const playlist = await (await app.fetch(
-      request(
-        "/api/playlists",
-        jsonRequest("POST", { name: "Temporary", trackIds: [track.id] }),
-      ),
-    )).json() as Playlist;
-    await app.fetch(
-      request(
-        "/api/schedules",
-        jsonRequest("POST", {
-          name: "Temporary schedule",
-          playlistId: playlist.id,
-          days: [1],
-          start: "08:00",
-          end: "09:00",
-          enabled: true,
-        }),
-      ),
-    );
+    expect(imported.imported).toHaveLength(1);
     await app.fetch(
       request(
         "/api/settings",
-        jsonRequest("PATCH", { globalVolume: 0.35, activePlaylistId: playlist.id }),
+        jsonRequest("PATCH", { globalVolume: 0.35 }),
       ),
     );
     await writeFile(join(root, "data", "session-cache", "stale.mp3"), "stale");
@@ -344,75 +382,18 @@ describe("HTTP API", () => {
       toolsDir: join(root, "tools"),
       decoderPath: "",
       sessionLibrary: true,
+      logger: silentLogger,
     });
     const state = reopened.store.snapshot();
     expect(state.tracks).toEqual([]);
-    expect(state.playlists).toEqual([]);
-    expect(state.schedules).toEqual([]);
     expect(state.settings.globalVolume).toBe(0.35);
-    expect(state.settings.activePlaylistId).toBe("all");
     expect(await readdir(join(root, "data", "session-cache"))).toEqual([]);
 
     const persisted = JSON.parse(
       await readFile(join(root, "data", "state.json"), "utf8"),
     ) as AppState;
     expect(persisted.tracks).toEqual([]);
-    expect(persisted.playlists).toEqual([]);
-    expect(persisted.schedules).toEqual([]);
-    expect(persisted.settings.activePlaylistId).toBe("all");
-  });
-
-  test("manages playlists and schedules and removes deleted track references", async () => {
-    const { app } = await makeApplication();
-    const track = (await upload(app)).imported[0];
-    const playlistResponse = await app.fetch(
-      request(
-        "/api/playlists",
-        jsonRequest("POST", { name: "Daily", trackIds: [track.id] }),
-      ),
-    );
-    expect(playlistResponse.status).toBe(201);
-    const playlist = await playlistResponse.json() as Playlist;
-
-    const scheduleResponse = await app.fetch(
-      request(
-        "/api/schedules",
-        jsonRequest("POST", {
-          name: "Overnight",
-          playlistId: playlist.id,
-          days: [5, 6],
-          start: "23:00",
-          end: "02:00",
-          enabled: true,
-        }),
-      ),
-    );
-    expect(scheduleResponse.status).toBe(201);
-    const schedule = await scheduleResponse.json() as Schedule;
-    expect(schedule.start).toBe("23:00");
-
-    const schedulePatch = await app.fetch(
-      request(
-        `/api/schedules/${schedule.id}`,
-        jsonRequest("PATCH", { enabled: false, days: [0, 1, 2] }),
-      ),
-    );
-    expect(schedulePatch.status).toBe(200);
-    expect(app.store.snapshot().schedules[0].enabled).toBe(false);
-
-    const deleteTrack = await app.fetch(
-      request(`/api/tracks/${track.id}`, { method: "DELETE" }),
-    );
-    expect(deleteTrack.status).toBe(200);
-    expect(app.store.snapshot().playlists[0].trackIds).toEqual([]);
-    expect((await app.fetch(request(`/api/media/${track.id}`))).status).toBe(404);
-
-    const deletePlaylist = await app.fetch(
-      request(`/api/playlists/${playlist.id}`, { method: "DELETE" }),
-    );
-    expect(deletePlaylist.status).toBe(200);
-    expect(app.store.snapshot().playlists).toEqual([]);
-    expect(app.store.snapshot().schedules).toEqual([]);
+    expect(persisted.settings.globalVolume).toBe(0.35);
   });
 
   test("recursively scans, deduplicates source paths, and preserves source files", async () => {
@@ -467,6 +448,7 @@ describe("HTTP API", () => {
       toolsDir: join(root, "tools"),
       decoderPath,
       sessionLibrary: true,
+      logger: silentLogger,
     });
     const sourceDirectory = join(root, "source");
     await mkdir(sourceDirectory);
@@ -488,6 +470,7 @@ describe("HTTP API", () => {
     expect(track.source).toBe("folder");
     expect(track.decodedFromKgm).toBe(true);
     expect(track.sourcePath).toBe(sourcePath);
+    expect(track.contentHash).toBe(sha256(sourceBytes));
     expect(track.storedName.endsWith(".mp3")).toBe(true);
     expect(await readdir(join(root, "data", "session-cache"))).toEqual([track.storedName]);
     expect(await readdir(join(root, "data", "music"))).toEqual([]);
@@ -524,5 +507,599 @@ describe("HTTP API", () => {
     expect(traversal.status).toBe(400);
     expect(await traversal.text()).not.toContain("secret");
     expect((await app.fetch(request("/api/not-found"))).status).toBe(404);
+  });
+});
+
+describe("play history API", () => {
+  async function logPlay(
+    app: Application,
+    fileName: string,
+    filePath: string,
+    source: "playlist" | "temporary" = "playlist",
+    contentHash?: string | null,
+  ): Promise<PlayHistoryEntry> {
+    const response = await app.fetch(
+      request(
+        "/api/history",
+        jsonRequest("POST", {
+          fileName,
+          filePath,
+          source,
+          ...(contentHash === undefined ? {} : { contentHash }),
+        }),
+      ),
+    );
+    expect(response.status).toBe(200);
+    const body = await response.json() as { entry: PlayHistoryEntry };
+    return body.entry;
+  }
+
+  test("records play starts permanently, checks duplicates, and survives session reopen", async () => {
+    const { root, app } = await makeApplication({ sessionLibrary: true });
+    expect(await (await app.fetch(request("/api/history"))).json()).toEqual({ entries: [] });
+
+    const before = Date.now();
+    const first = await logPlay(app, "01. 周杰伦 - 稻香.mp3", "/music/first.mp3");
+    const after = Date.now();
+    expect(first.id).toBeTruthy();
+    expect(Date.parse(first.startedAt)).toBeGreaterThanOrEqual(before);
+    expect(Date.parse(first.startedAt)).toBeLessThanOrEqual(after);
+    expect(first).toEqual({
+      id: first.id,
+      fileName: "01. 周杰伦 - 稻香.mp3",
+      filePath: "/music/first.mp3",
+      startedAt: first.startedAt,
+      source: "playlist",
+      contentHash: null,
+      duplicateOf: null,
+    });
+    expect("completedAt" in first).toBe(false);
+
+    const second = await logPlay(
+      app,
+      "稻香.flac",
+      "D:\\another\\稻香.flac",
+      "temporary",
+    );
+    expect(second.duplicateOf).toEqual({
+      id: first.id,
+      fileName: first.fileName,
+      filePath: first.filePath,
+      startedAt: first.startedAt,
+    });
+
+    const checkResponse = await app.fetch(
+      request(
+        "/api/history/check",
+        jsonRequest("POST", {
+          fileNames: ["C:\\copies\\稻香周杰伦.mp4", "晴天.mp3"],
+        }),
+      ),
+    );
+    expect(checkResponse.status).toBe(200);
+    const matches = (await checkResponse.json()).matches as HistoryDuplicateMatch[];
+    expect(matches).toHaveLength(1);
+    expect(matches[0].fileName).toBe("C:\\copies\\稻香周杰伦.mp4");
+    expect(matches[0].entry.id).toBe(first.id);
+    expect(matches[0].matchType).toBe("name");
+
+    const listed = (await (await app.fetch(request("/api/history"))).json()) as {
+      entries: PlayHistoryEntry[];
+    };
+    expect(listed.entries).toEqual([first, second]);
+
+    const reopened = await createApplication({
+      dataDir: join(root, "data"),
+      distDir: join(root, "dist"),
+      toolsDir: join(root, "tools"),
+      decoderPath: "",
+      sessionLibrary: true,
+      logger: silentLogger,
+    });
+    expect(reopened.store.snapshot().tracks).toEqual([]);
+    expect(await (await reopened.fetch(request("/api/history"))).json()).toEqual({
+      entries: [first, second],
+    });
+    expect(JSON.parse(await readFile(join(root, "data", "history.json"), "utf8")))
+      .toEqual({ entries: [first, second], whitelist: [] });
+    expect((await readdir(join(root, "data"))).filter((name) => name.endsWith(".tmp")))
+      .toEqual([]);
+  });
+
+  test("checks candidate hashes conservatively and persists them on play records", async () => {
+    const { app } = await makeApplication();
+    const contentHash = "a".repeat(64);
+    const first = await logPlay(
+      app,
+      "original-file-name.mp3",
+      "/music/original.mp3",
+      "playlist",
+      contentHash,
+    );
+    const legacy = await logPlay(app, "legacy-file.mp3", "/music/legacy.mp3");
+    expect(legacy.contentHash).toBeNull();
+
+    const response = await app.fetch(
+      request(
+        "/api/history/check",
+        jsonRequest("POST", {
+          candidates: [
+            { fileName: "renamed-copy.mp4", contentHash },
+            { fileName: "different-name-and-bytes.mp3", contentHash: "b".repeat(64) },
+            { fileName: "zzz-no-legacy-hash.mp3", contentHash: "c".repeat(64) },
+            { fileName: "no-hash.mp3", contentHash: null },
+          ],
+        }),
+      ),
+    );
+    expect(response.status).toBe(200);
+    const matches = (await response.json()).matches as HistoryDuplicateMatch[];
+    expect(matches).toHaveLength(1);
+    expect(matches[0].fileName).toBe("renamed-copy.mp4");
+    expect(matches[0].matchType).toBe("hash");
+    expect(matches[0].entry.id).toBe(first.id);
+    expect(matches[0].similarity).toBe(1);
+
+    const second = await logPlay(
+      app,
+      "another-renamed-copy.wav",
+      "/music/renamed.wav",
+      "temporary",
+      contentHash,
+    );
+    expect(second.contentHash).toBe(contentHash);
+    expect(second.duplicateOf).toEqual({
+      id: first.id,
+      fileName: first.fileName,
+      filePath: first.filePath,
+      startedAt: first.startedAt,
+    });
+    expect(JSON.parse(await readFile(join(app.store.dataDir, "history.json"), "utf8")).entries)
+      .toEqual([first, legacy, second]);
+  });
+
+  test("honors whitelist paths in prechecks and server-side writes without disabling logs", async () => {
+    const { root, app } = await makeApplication({ sessionLibrary: true });
+    const allowedDirectory = join(root, "allowed");
+    await mkdir(join(allowedDirectory, "nested"), { recursive: true });
+    const sharedBytes = new Uint8Array([1, 2, 3, 4]);
+    const contentHash = sha256(sharedBytes);
+    const first = await logPlay(
+      app,
+      "Original Song.mp3",
+      "/music/original.mp3",
+      "playlist",
+      contentHash,
+    );
+    const whitelist = ["C:\\Music", allowedDirectory];
+    await writeFile(
+      join(root, "data", "history.json"),
+      JSON.stringify({ entries: [first], whitelist }),
+    );
+    const whitelistedApp = await createApplication({
+      dataDir: join(root, "data"),
+      distDir: join(root, "dist"),
+      toolsDir: join(root, "tools"),
+      decoderPath: "",
+      sessionLibrary: true,
+      logger: silentLogger,
+    });
+
+    const directPath = join(allowedDirectory, "Original Song.mp4");
+    const importPath = join(allowedDirectory, "nested", "renamed-import.wav");
+    await writeFile(directPath, new Uint8Array([9, 8, 7]));
+    await writeFile(importPath, sharedBytes);
+    const openResponse = await whitelistedApp.fetch(
+      request("/api/temporary/open", jsonRequest("POST", { filePath: directPath })),
+    );
+    expect(openResponse.status).toBe(200);
+    const opened = await openResponse.json() as {
+      fileName: string;
+      filePath: string;
+      contentHash: string;
+    };
+    const directCandidate = {
+      fileName: opened.fileName,
+      filePath: opened.filePath,
+      contentHash: opened.contentHash,
+    };
+    const previewResponse = await whitelistedApp.fetch(
+      request("/api/import/preview", jsonRequest("POST", { paths: [importPath] })),
+    );
+    expect(previewResponse.status).toBe(200);
+    const preview = await previewResponse.json() as {
+      candidates: { fileName: string; filePath?: string; contentHash: string | null }[];
+    };
+    const importCandidate = {
+      ...preview.candidates[0],
+      filePath: preview.candidates[0].filePath ?? importPath,
+    };
+    expect(preview.candidates[0]?.filePath).toBe(importPath);
+    const windowsCandidate = {
+      fileName: "Original Song.flac",
+      filePath: "c:/music/subfolder/repeat.flac",
+      contentHash: "b".repeat(64),
+    };
+
+    const bypassResponse = await whitelistedApp.fetch(
+      request(
+        "/api/history/check",
+        jsonRequest("POST", {
+          candidates: [directCandidate, importCandidate, windowsCandidate],
+        }),
+      ),
+    );
+    expect(bypassResponse.status).toBe(200);
+    expect(await bypassResponse.json()).toEqual({ matches: [] });
+
+    const normalResponse = await whitelistedApp.fetch(
+      request(
+        "/api/history/check",
+        jsonRequest("POST", {
+          candidates: [
+            { fileName: "renamed-browser-upload.mp3", contentHash },
+            { fileName: "Original Song.ogg", filePath: join(root, "outside", "song.ogg") },
+          ],
+        }),
+      ),
+    );
+    expect(normalResponse.status).toBe(200);
+    const normalMatches = (await normalResponse.json()).matches as HistoryDuplicateMatch[];
+    expect(normalMatches).toHaveLength(2);
+    expect(normalMatches.map((match) => match.matchType)).toEqual(["hash", "name"]);
+
+    const direct = await logPlay(
+      whitelistedApp,
+      directCandidate.fileName,
+      directCandidate.filePath,
+      "temporary",
+      directCandidate.contentHash,
+    );
+    const imported = await logPlay(
+      whitelistedApp,
+      importCandidate.fileName,
+      importCandidate.filePath,
+      "playlist",
+      importCandidate.contentHash,
+    );
+    expect(direct.duplicateOf).toBeNull();
+    expect(imported.duplicateOf).toBeNull();
+    expect(direct.contentHash).toBe(directCandidate.contentHash);
+    expect(imported.contentHash).toBe(contentHash);
+
+    const outside = await logPlay(
+      whitelistedApp,
+      "Original Song.flac",
+      join(root, "outside", "song.flac"),
+      "temporary",
+      "c".repeat(64),
+    );
+    expect(outside.duplicateOf?.id).toBe(first.id);
+
+    expect(await (await whitelistedApp.fetch(request("/api/history"))).json()).toEqual({
+      entries: [first, direct, imported, outside],
+    });
+    expect(JSON.parse(await readFile(join(root, "data", "history.json"), "utf8"))).toEqual({
+      entries: [first, direct, imported, outside],
+      whitelist,
+    });
+  });
+
+  test("rejects invalid history requests and unsupported methods", async () => {
+    const { app } = await makeApplication();
+    const valid = {
+      fileName: "Song.mp3",
+      filePath: "/music/Song.mp3",
+      source: "playlist",
+    };
+    const invalidEntries: unknown[] = [
+      null,
+      {},
+      { ...valid, source: "finished" },
+      { ...valid, fileName: "" },
+      { ...valid, filePath: 42 },
+      { ...valid, startedAt: new Date().toISOString() },
+      { ...valid, completedAt: new Date().toISOString() },
+      { ...valid, fileName: "x".repeat(513) },
+      { ...valid, contentHash: "not-a-sha256" },
+      { ...valid, contentHash: "A".repeat(64) },
+    ];
+    for (const body of invalidEntries) {
+      const response = await app.fetch(request("/api/history", jsonRequest("POST", body)));
+      expect(response.status).toBe(400);
+      expect((await response.json()).error).toBeTruthy();
+    }
+
+    const invalidChecks: unknown[] = [
+      {},
+      { fileNames: ["Song.mp3", 3] },
+      { fileNames: [""] },
+      { fileNames: Array.from({ length: 101 }, () => "Song.mp3") },
+      { fileNames: ["x".repeat(513)] },
+      { fileNames: ["Song.mp3"], extra: true },
+      { fileNames: ["Song.mp3"], candidates: [] },
+      { candidates: "Song.mp3" },
+      { candidates: [{ fileName: "Song.mp3", contentHash: "ABC" }] },
+      { candidates: [{ fileName: "Song.mp3", contentHash: "A".repeat(64) }] },
+      { candidates: [{ fileName: "Song.mp3", contentHash: null, extra: true }] },
+      { candidates: [{ fileName: "Song.mp3", filePath: 42 }] },
+      { candidates: [{ fileName: "Song.mp3", filePath: "" }] },
+      { candidates: [{ fileName: "Song.mp3", filePath: "x".repeat(4_097) }] },
+    ];
+    for (const body of invalidChecks) {
+      const response = await app.fetch(
+        request("/api/history/check", jsonRequest("POST", body)),
+      );
+      expect(response.status).toBe(400);
+    }
+
+    const malformed = await app.fetch(
+      request("/api/history", { method: "POST", body: "not-json" }),
+    );
+    expect(malformed.status).toBe(400);
+    const wrongCheckMethod = await app.fetch(request("/api/history/check"));
+    expect(wrongCheckMethod.status).toBe(405);
+    expect(wrongCheckMethod.headers.get("allow")).toBe("POST");
+    const wrongHistoryMethod = await app.fetch(request("/api/history", { method: "PUT" }));
+    expect(wrongHistoryMethod.status).toBe(405);
+    expect(wrongHistoryMethod.headers.get("allow")).toBe("GET, POST");
+
+    const noMatches = await app.fetch(
+      request(
+        "/api/history/check",
+        jsonRequest("POST", { fileNames: ["No Entries Yet.mp3"] }),
+      ),
+    );
+    expect(noMatches.status).toBe(200);
+    expect(await noMatches.json()).toEqual({ matches: [] });
+    const emptyCheck = await app.fetch(
+      request("/api/history/check", jsonRequest("POST", { fileNames: [] })),
+    );
+    expect(emptyCheck.status).toBe(200);
+    expect(await emptyCheck.json()).toEqual({ matches: [] });
+  });
+});
+
+describe("import preview API", () => {
+  test("returns stable nested file names without writing state, copies, or history", async () => {
+    const { root, app } = await makeApplication();
+    const source = join(root, "source");
+    await mkdir(join(source, "nested", "deep"), { recursive: true });
+    await mkdir(join(source, "duplicate"), { recursive: true });
+    await writeFile(join(source, "Zeta.flac"), new Uint8Array([1, 2, 3]));
+    await writeFile(join(source, "nested", "Alpha.mp3"), new Uint8Array([4, 5, 6]));
+    await writeFile(join(source, "nested", "deep", "Beta.MP4"), new Uint8Array([7, 8]));
+    await writeFile(join(source, "duplicate", "Alpha.mp3"), new Uint8Array([9]));
+    await writeFile(join(source, "nested", "notes.txt"), "not audio");
+
+    await app.fetch(
+      request("/api/settings", jsonRequest("PATCH", { globalVolume: 0.42 })),
+    );
+    const stateBefore = app.store.snapshot();
+    const stateFileBefore = await readFile(join(root, "data", "state.json"), "utf8");
+
+    const response = await app.fetch(
+      request("/api/import/preview", jsonRequest("POST", { folder: source })),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      fileNames: ["Alpha.mp3", "Beta.MP4", "Zeta.flac"],
+      candidates: [
+        { fileName: "Alpha.mp3", filePath: expect.any(String), contentHash: sha256(new Uint8Array([9])) },
+        { fileName: "Alpha.mp3", filePath: expect.any(String), contentHash: sha256(new Uint8Array([4, 5, 6])) },
+        { fileName: "Beta.MP4", filePath: expect.any(String), contentHash: sha256(new Uint8Array([7, 8])) },
+        { fileName: "Zeta.flac", filePath: expect.any(String), contentHash: sha256(new Uint8Array([1, 2, 3])) },
+      ],
+    });
+    expect(app.store.snapshot()).toEqual(stateBefore);
+    expect(await readFile(join(root, "data", "state.json"), "utf8")).toBe(stateFileBefore);
+    expect(await readdir(join(root, "data", "music"))).toEqual([]);
+    expect(await readdir(join(root, "data", "originals"))).toEqual([]);
+    expect(await readdir(join(root, "data"))).not.toContain("history.json");
+    expect([...await readFile(join(source, "nested", "Alpha.mp3"))]).toEqual([4, 5, 6]);
+  });
+
+  test("previews files and directories through paths only with direct file access", async () => {
+    const { root, app } = await makeApplication();
+    const directFile = join(root, "Direct.mp3");
+    await writeFile(directFile, new Uint8Array([1]));
+    const forbidden = await app.fetch(
+      request("/api/import/preview", jsonRequest("POST", { paths: [directFile] })),
+    );
+    expect(forbidden.status).toBe(403);
+    expect((await forbidden.json()).error).toContain("session library mode");
+
+    const session = await makeApplication({ sessionLibrary: true });
+    const directory = join(session.root, "selected");
+    await mkdir(join(directory, "nested"), { recursive: true });
+    await writeFile(join(directory, "nested", "Two.ogg"), new Uint8Array([2]));
+    await writeFile(join(directory, "ignored.txt"), "ignored");
+    const stateBefore = session.app.store.snapshot();
+    const response = await session.app.fetch(
+      request(
+        "/api/import/preview",
+        jsonRequest("POST", {
+          paths: [directFile, directory, join(directory, "ignored.txt")],
+        }),
+      ),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      fileNames: ["Direct.mp3", "Two.ogg"],
+      candidates: [
+        { fileName: "Direct.mp3", filePath: expect.any(String), contentHash: sha256(new Uint8Array([1])) },
+        { fileName: "Two.ogg", filePath: expect.any(String), contentHash: sha256(new Uint8Array([2])) },
+      ],
+    });
+    expect(session.app.store.snapshot()).toEqual(stateBefore);
+    expect(await readdir(join(session.root, "data"))).not.toContain("history.json");
+  });
+
+  test("returns clear errors for invalid paths and preview bodies", async () => {
+    const { root, app } = await makeApplication({ sessionLibrary: true });
+    const missing = join(root, "missing");
+    const missingFolder = await app.fetch(
+      request("/api/import/preview", jsonRequest("POST", { folder: missing })),
+    );
+    expect(missingFolder.status).toBe(400);
+    expect((await missingFolder.json()).error).toContain("Cannot preview folder");
+
+    const missingPath = await app.fetch(
+      request("/api/import/preview", jsonRequest("POST", { paths: [missing] })),
+    );
+    expect(missingPath.status).toBe(400);
+    expect((await missingPath.json()).error).toContain("Cannot preview path");
+
+    const invalidBodies: unknown[] = [
+      null,
+      {},
+      { paths: [] },
+      { paths: "song.mp3" },
+      { paths: [""] },
+      { folder: "" },
+      { paths: [missing], folder: root },
+      { folder: root, extra: true },
+    ];
+    for (const body of invalidBodies) {
+      const response = await app.fetch(
+        request("/api/import/preview", jsonRequest("POST", body)),
+      );
+      expect(response.status).toBe(400);
+      expect((await response.json()).error).toBeTruthy();
+    }
+    expect((await app.fetch(request("/api/import/preview"))).status).toBe(405);
+  });
+
+  test("accepts the singular path and directory preview contract", async () => {
+    const { root, app } = await makeApplication();
+    const source = join(root, "preview-source");
+    await mkdir(join(source, "nested"), { recursive: true });
+    const directFile = join(source, "nested", "Actual song.MP4");
+    const kgmFile = join(source, "nested", "Excluded.kgm");
+    await writeFile(directFile, new Uint8Array([1, 2, 3, 4]));
+    await writeFile(kgmFile, new Uint8Array([5, 6]));
+
+    const directoryResponse = await app.fetch(
+      request(
+        "/api/import/preview",
+        jsonRequest("POST", { path: source, directory: true }),
+      ),
+    );
+    expect(directoryResponse.status).toBe(200);
+    expect(await directoryResponse.json()).toEqual({
+      fileNames: ["Actual song.MP4"],
+      candidates: [{
+        fileName: "Actual song.MP4",
+        filePath: expect.any(String),
+        contentHash: sha256(new Uint8Array([1, 2, 3, 4])),
+      }],
+    });
+
+    const directForbidden = await app.fetch(
+      request("/api/import/preview", jsonRequest("POST", { path: directFile })),
+    );
+    expect(directForbidden.status).toBe(403);
+
+    const session = await makeApplication({ sessionLibrary: true });
+    const fileResponse = await session.app.fetch(
+      request("/api/import/preview", jsonRequest("POST", { path: directFile })),
+    );
+    expect(fileResponse.status).toBe(200);
+    expect(await fileResponse.json()).toEqual({
+      fileNames: ["Actual song.MP4"],
+      candidates: [{
+        fileName: "Actual song.MP4",
+        filePath: expect.any(String),
+        contentHash: sha256(new Uint8Array([1, 2, 3, 4])),
+      }],
+    });
+    const kgmResponse = await session.app.fetch(
+      request("/api/import/preview", jsonRequest("POST", { path: kgmFile })),
+    );
+    expect(kgmResponse.status).toBe(200);
+    expect(await kgmResponse.json()).toEqual({ fileNames: [], candidates: [] });
+    expect(session.app.store.snapshot().tracks).toEqual([]);
+
+    const invalid = await session.app.fetch(
+      request(
+        "/api/import/preview",
+        jsonRequest("POST", { path: directFile, directory: "yes" }),
+      ),
+    );
+    expect(invalid.status).toBe(400);
+  });
+});
+
+describe("temporary media API", () => {
+  test("opens direct files only and serves their bytes by random ID with ranges", async () => {
+    const { root, app } = await makeApplication({ sessionLibrary: true });
+    const filePath = join(root, "Temporary #100%.MP4");
+    const bytes = new Uint8Array([0, 1, 2, 3, 4, 5, 6]);
+    await writeFile(filePath, bytes);
+    const stateBefore = app.store.snapshot();
+
+    const open = () => app.fetch(
+      request("/api/temporary/open", jsonRequest("POST", { filePath })),
+    );
+    const firstResponse = await open();
+    expect(firstResponse.status).toBe(200);
+    const first = await firstResponse.json() as {
+      id: string;
+      fileName: string;
+      filePath: string;
+      contentHash: string;
+    };
+    expect(first.fileName).toBe("Temporary #100%.MP4");
+    expect(first.filePath).toBe(filePath);
+    expect(first.contentHash).toBe(sha256(bytes));
+    expect(first.id).toMatch(/^[0-9a-f-]{36}$/);
+    const second = await (await open()).json() as { id: string };
+    expect(second.id).not.toBe(first.id);
+    expect(app.store.snapshot()).toEqual(stateBefore);
+    expect(await readdir(join(root, "data", "music"))).toEqual([]);
+
+    const range = await app.fetch(
+      request(`/api/temporary-media/${first.id}`, { headers: { Range: "bytes=2-4" } }),
+    );
+    expect(range.status).toBe(206);
+    expect(range.headers.get("content-type")).toBe("video/mp4");
+    expect(range.headers.get("content-range")).toBe("bytes 2-4/7");
+    expect(new Uint8Array(await range.arrayBuffer())).toEqual(bytes.slice(2, 5));
+
+    const head = await app.fetch(request(`/api/temporary-media/${first.id}`, { method: "HEAD" }));
+    expect(head.status).toBe(200);
+    expect(head.headers.get("content-length")).toBe("7");
+    expect(await head.arrayBuffer()).toEqual(new ArrayBuffer(0));
+    expect((await app.fetch(request("/api/temporary-media/not-a-real-id"))).status).toBe(404);
+    expect((await app.fetch(request(`/api/temporary-media/${encodeURIComponent(filePath)}`))).status).toBe(404);
+    expect([...await readFile(filePath)]).toEqual([...bytes]);
+  });
+
+  test("rejects web direct access, invalid opens, and unsupported methods", async () => {
+    const { root, app } = await makeApplication();
+    const filePath = join(root, "song.mp3");
+    await writeFile(filePath, "audio");
+    const forbidden = await app.fetch(
+      request("/api/temporary/open", jsonRequest("POST", { filePath })),
+    );
+    expect(forbidden.status).toBe(403);
+
+    const session = await makeApplication({ sessionLibrary: true });
+    const kgmPath = join(session.root, "locked.kgm");
+    await writeFile(kgmPath, "encoded");
+    const invalidBodies: unknown[] = [
+      null,
+      {},
+      { filePath: 42 },
+      { filePath: kgmPath },
+      { filePath, extra: true },
+    ];
+    for (const body of invalidBodies) {
+      const response = await session.app.fetch(
+        request("/api/temporary/open", jsonRequest("POST", body)),
+      );
+      expect(response.status).toBe(400);
+    }
+    expect((await session.app.fetch(request("/api/temporary/open"))).status).toBe(405);
   });
 });

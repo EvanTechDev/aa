@@ -2,6 +2,7 @@ use std::{
     fs,
     io,
     net::{SocketAddr, TcpListener, TcpStream},
+    path::Path,
     sync::Mutex,
     thread,
     time::Duration,
@@ -11,6 +12,83 @@ use tauri::{webview::WebviewWindowBuilder, Manager, RunEvent, WebviewUrl};
 use tauri_plugin_shell::{process::CommandChild, ShellExt};
 
 const HOST: &str = "127.0.0.1";
+const SUPPORTED_EXTENSIONS: [&str; 8] = [
+    "mp3", "wav", "ogg", "flac", "m4a", "aac", "opus", "mp4",
+];
+
+struct PendingFiles(Mutex<Vec<String>>);
+
+impl PendingFiles {
+    fn new(files: Vec<String>) -> Self {
+        Self(Mutex::new(files))
+    }
+
+    fn take(&self) -> Vec<String> {
+        let mut files = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *files)
+    }
+
+    #[cfg(desktop)]
+    fn extend(&self, new_files: Vec<String>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend(new_files);
+    }
+}
+
+fn has_supported_extension(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            SUPPORTED_EXTENSIONS
+                .iter()
+                .any(|supported| extension.eq_ignore_ascii_case(supported))
+        })
+}
+
+fn supported_file_args<I>(argv: I) -> Vec<String>
+where
+    I: IntoIterator<Item = String>,
+{
+    argv.into_iter()
+        .skip(1)
+        .filter(|argument| has_supported_extension(argument))
+        .collect()
+}
+
+#[tauri::command]
+fn take_pending_files(pending: tauri::State<'_, PendingFiles>) -> Vec<String> {
+    pending.take()
+}
+
+#[cfg(desktop)]
+fn handle_secondary_instance(app: &tauri::AppHandle, argv: Vec<String>) {
+    use tauri::Emitter;
+
+    let files = supported_file_args(argv);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+
+        if !files.is_empty() {
+            if let Err(error) = window.emit("open-files", files) {
+                eprintln!("向主窗口发送文件路径失败: {error}");
+            }
+        }
+    } else if !files.is_empty() {
+        // A second launch can race with initial window creation; keep those paths
+        // available to the same take_pending_files command instead of dropping them.
+        if let Some(pending) = app.try_state::<PendingFiles>() {
+            pending.extend(files);
+        }
+    }
+}
 
 struct ServerProcess(Mutex<Option<CommandChild>>);
 
@@ -42,7 +120,23 @@ fn wait_for_server(port: u16) -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app = tauri::Builder::default()
+    let pending_files = supported_file_args(
+        std::env::args_os().map(|argument| argument.to_string_lossy().into_owned()),
+    );
+
+    let mut builder = tauri::Builder::default()
+        .manage(PendingFiles::new(pending_files))
+        .invoke_handler(tauri::generate_handler![take_pending_files]);
+
+    #[cfg(desktop)]
+    {
+        // The single-instance plugin must be registered before all other plugins.
+        builder = builder.plugin(tauri_plugin_single_instance::init(
+            |app, argv, _cwd| handle_secondary_instance(app, argv),
+        ));
+    }
+
+    let app = builder
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -101,4 +195,75 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn filters_argv_and_preserves_multiple_file_order() {
+        let argv = strings(&[
+            r"C:\Program Files\播放器\player.exe",
+            r"C:\Music\first song.MP3",
+            r"D:\Video\clip.Mp4",
+            r"D:\Music\encoded.kgm",
+            "--unknown-option",
+            r"D:\Music\archive.mp3.backup",
+            "/tmp/second.opus",
+        ]);
+
+        assert_eq!(
+            supported_file_args(argv),
+            strings(&[
+                r"C:\Music\first song.MP3",
+                r"D:\Video\clip.Mp4",
+                "/tmp/second.opus",
+            ])
+        );
+    }
+
+    #[test]
+    fn accepts_every_associated_extension_case_insensitively() {
+        let argv = std::iter::once("player.exe".to_string())
+            .chain(
+                SUPPORTED_EXTENSIONS
+                    .iter()
+                    .map(|extension| format!(r"C:\Media\sample.{extension}")),
+            )
+            .collect::<Vec<_>>();
+
+        assert_eq!(supported_file_args(argv.clone()), argv[1..].to_vec());
+    }
+
+    #[test]
+    fn supported_extensions_match_the_file_association_contract() {
+        assert_eq!(
+            SUPPORTED_EXTENSIONS,
+            ["mp3", "wav", "ogg", "flac", "m4a", "aac", "opus", "mp4"]
+        );
+        assert!(!SUPPORTED_EXTENSIONS.contains(&"kgm"));
+    }
+
+    #[test]
+    fn skips_executable_even_when_it_has_a_supported_suffix() {
+        assert_eq!(
+            supported_file_args(strings(&["renamed-player.mp3", "song.wav"])),
+            strings(&["song.wav"])
+        );
+        assert!(supported_file_args(strings(&["player.exe"])).is_empty());
+        assert!(supported_file_args(strings(&["player.exe", "sound.kgm"])).is_empty());
+    }
+
+    #[test]
+    fn pending_files_are_returned_once_and_cleared() {
+        let pending = PendingFiles::new(strings(&["one.mp3", "two.flac"]));
+
+        assert_eq!(pending.take(), strings(&["one.mp3", "two.flac"]));
+        assert!(pending.take().is_empty());
+    }
 }

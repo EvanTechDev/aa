@@ -1,11 +1,16 @@
 import type {
+  HistoryCandidate,
+  HistoryDuplicateMatch,
+  PlayHistoryEntry,
+  PlaySource,
+} from "@shared/history";
+import type {
   AppState,
   DecoderStatus,
   FadeAnalysis,
   ImportResult,
-  Playlist,
-  Schedule,
   Settings,
+  TemporaryMediaDescriptor,
   Track,
 } from "@shared/types";
 
@@ -29,10 +34,59 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
+export interface ImportPreviewResult {
+  fileNames: string[];
+  candidates: (HistoryCandidate & { contentHash: string | null })[];
+}
+
+export async function historyCandidateForUpload(file: File): Promise<HistoryCandidate> {
+  try {
+    if (!globalThis.crypto?.subtle) throw new Error("Web Crypto is unavailable");
+    const bytes = await file.arrayBuffer();
+    const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
+    const contentHash = Array.from(new Uint8Array(digest), (byte) =>
+      byte.toString(16).padStart(2, "0")
+    ).join("");
+    return { fileName: file.name, contentHash };
+  } catch {
+    return { fileName: file.name, contentHash: null };
+  }
+}
+
+async function recordHistory(input: HistoryCandidate & {
+  filePath: string;
+  source: PlaySource;
+}): Promise<PlayHistoryEntry> {
+  const response = await request<{ entry: PlayHistoryEntry }>("/api/history", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  return response.entry;
+}
+
 export const api = {
   state: () => request<AppState>("/api/state"),
   decoder: () => request<DecoderStatus>("/api/decoder"),
   capabilities: () => request<{ sessionLibrary: boolean; directFileAccess: boolean }>("/api/capabilities"),
+  openTemporary: (filePath: string) => request<TemporaryMediaDescriptor>("/api/temporary/open", {
+    method: "POST",
+    body: JSON.stringify({ filePath }),
+  }),
+  history: () => request<{ entries: PlayHistoryEntry[] }>("/api/history"),
+  checkHistory: (candidates: readonly HistoryCandidate[]) => request<{ matches: HistoryDuplicateMatch[] }>("/api/history/check", {
+    method: "POST",
+    body: JSON.stringify({ candidates }),
+  }),
+  recordHistory,
+  logPlayback: recordHistory,
+  previewImport: (path: string, directory = false) => request<ImportPreviewResult>("/api/import/preview", {
+    method: "POST",
+    body: JSON.stringify({ path, directory }),
+  }),
+  previewImportPaths: (paths: string[]) => request<ImportPreviewResult>("/api/import/preview", {
+    method: "POST",
+    body: JSON.stringify({ paths }),
+  }),
   importPaths: (paths: string[]) => request<ImportResult>("/api/import/paths", {
     method: "POST",
     body: JSON.stringify({ paths }),
@@ -63,18 +117,4 @@ export const api = {
     method: "PATCH",
     body: JSON.stringify(patch),
   }),
-  createPlaylist: (name: string) => request<Playlist>("/api/playlists", {
-    method: "POST",
-    body: JSON.stringify({ name, trackIds: [] }),
-  }),
-  updatePlaylist: (id: string, patch: Partial<Pick<Playlist, "name" | "trackIds">>) =>
-    request(`/api/playlists/${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
-  deletePlaylist: (id: string) => request(`/api/playlists/${id}`, { method: "DELETE" }),
-  createSchedule: (schedule: Omit<Schedule, "id">) => request<Schedule>("/api/schedules", {
-    method: "POST",
-    body: JSON.stringify(schedule),
-  }),
-  updateSchedule: (id: string, patch: Partial<Omit<Schedule, "id">>) =>
-    request(`/api/schedules/${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
-  deleteSchedule: (id: string) => request(`/api/schedules/${id}`, { method: "DELETE" }),
 };

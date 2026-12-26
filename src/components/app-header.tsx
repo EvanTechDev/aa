@@ -2,12 +2,12 @@ import { useEffect, useState } from "react";
 import type { DecoderStatus } from "@shared/types";
 import { cn } from "@/lib/utils";
 
-export type Page = "studio" | "library" | "schedules";
+export type Page = "studio" | "library" | "history";
 
 const NAV_ITEMS = [
   { id: "studio" as const, label: "直播台" },
-  { id: "library" as const, label: "曲库" },
-  { id: "schedules" as const, label: "节目单" },
+  { id: "library" as const, label: "播放列表" },
+  { id: "history" as const, label: "播放记录" },
 ];
 
 export function AppHeader({ page, onPage }: {

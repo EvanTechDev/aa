@@ -28,3 +28,15 @@ export function estimatePlaybackDuration(tracks: Track[], gapSeconds: number): P
   }
   return { seconds, pending };
 }
+
+export function formatEstimatedCompletion(seconds: number, from = new Date()): string {
+  const safeSeconds = Number.isFinite(seconds) ? Math.max(0, seconds) : 0;
+  const finish = new Date(from.getTime() + safeSeconds * 1000);
+  const time = `${String(finish.getHours()).padStart(2, "0")}:${String(finish.getMinutes()).padStart(2, "0")}`;
+  const startDay = new Date(from.getFullYear(), from.getMonth(), from.getDate()).getTime();
+  const finishDay = new Date(finish.getFullYear(), finish.getMonth(), finish.getDate()).getTime();
+  const daysLater = Math.round((finishDay - startDay) / 86_400_000);
+  if (daysLater <= 0) return time;
+  if (daysLater === 1) return `明天 ${time}`;
+  return `${finish.getMonth() + 1}月${finish.getDate()}日 ${time}`;
+}

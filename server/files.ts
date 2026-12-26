@@ -56,12 +56,19 @@ export async function mediaResponse(
   } else {
     path = resolveInside(musicDir, track.storedName);
   }
+  return mediaFileResponse(request, path, `.${track.format.toLowerCase()}`);
+}
+
+export async function mediaFileResponse(
+  request: Request,
+  path: string,
+  extension: string,
+): Promise<Response> {
   const info = await fileStat(path);
   if (!info) throw new HttpError(404, "Media file not found");
 
   const file = Bun.file(path);
-  const extension = `.${track.format.toLowerCase()}`;
-  const contentType = AUDIO_MIME_TYPES[extension] ?? "application/octet-stream";
+  const contentType = AUDIO_MIME_TYPES[extension.toLowerCase()] ?? "application/octet-stream";
   const baseHeaders: Record<string, string> = {
     "Accept-Ranges": "bytes",
     "Content-Type": contentType,

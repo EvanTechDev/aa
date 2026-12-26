@@ -1,25 +1,24 @@
-import { randomUUID } from "node:crypto";
-import { join, resolve } from "node:path";
-import type {
-  Playlist,
-  Schedule,
-  Track,
-} from "../shared/types.ts";
+import { extname, join, resolve } from "node:path";
+import type { Track } from "../shared/types.ts";
 import { MAX_IMPORT_PATHS } from "./constants.ts";
-import { HttpError, errorResponse } from "./errors.ts";
-import { mediaResponse, staticResponse } from "./files.ts";
+import { logDiagnostic, validateDiagnostic } from "./diagnostics.ts";
+import { HttpError, errorResponse, messageFromError } from "./errors.ts";
+import { mediaFileResponse, mediaResponse, staticResponse } from "./files.ts";
+import { PlayHistoryStore } from "./history.ts";
+import { previewImportCandidates, validateImportPreview } from "./import-preview.ts";
 import { createKgmDecoder } from "./kgm.ts";
 import { LibraryImporter } from "./library.ts";
+import { createLogger, displayFileName, type Logger } from "./logger.ts";
 import { StateStore } from "./store.ts";
+import { TemporaryMediaStore } from "./temporary-media.ts";
 import {
   requireObject,
-  validatePlaylistCreate,
-  validatePlaylistPatch,
-  validateScheduleCreate,
-  validateSchedulePatch,
+  validateHistoryCheck,
+  validateHistoryEntry,
   validateSettingsPatch,
   validateTrackOrder,
   validateTrackPatch,
+  type SettingsPatch,
 } from "./validation.ts";
 
 export interface ApplicationOptions {
@@ -29,6 +28,7 @@ export interface ApplicationOptions {
   decoderPath?: string;
   platform?: NodeJS.Platform;
   sessionLibrary?: boolean;
+  logger?: Logger;
 }
 
 export interface Application {
@@ -44,12 +44,59 @@ function method(request: Request, ...allowed: string[]): void {
   }
 }
 
-async function jsonBody(request: Request): Promise<unknown> {
+async function jsonBody(request: Request, maximumBytes?: number): Promise<unknown> {
   try {
-    return await request.json();
-  } catch {
+    if (maximumBytes === undefined) return await request.json();
+    const declaredLength = Number(request.headers.get("content-length"));
+    if (Number.isFinite(declaredLength) && declaredLength > maximumBytes) {
+      throw new HttpError(413, "Diagnostic request is too large");
+    }
+    const text = await request.text();
+    if (new TextEncoder().encode(text).byteLength > maximumBytes) {
+      throw new HttpError(413, "Diagnostic request is too large");
+    }
+    return JSON.parse(text) as unknown;
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
     throw new HttpError(400, "Request body must contain valid JSON");
   }
+}
+
+const enhancementSettingKeys = new Set([
+  "audioEnhancementEnabled",
+  "shortTermLeveling",
+  "busCompression",
+  "multibandDynamics",
+  "deEsser",
+  "subsonicHighPass",
+  "stereoWidth",
+]);
+
+function logSettingsUpdated(logger: Logger, patch: SettingsPatch): void {
+  const fields = Object.keys(patch);
+  const enhancement: Record<string, unknown> = {};
+  const changes: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(patch)) {
+    (enhancementSettingKeys.has(key) ? enhancement : changes)[key] = value;
+  }
+  logger.info("settings.updated", {
+    fields: fields.length > 0 ? fields.join(",") : "(none)",
+    ...(Object.keys(changes).length > 0 ? { changes } : {}),
+    ...(Object.keys(enhancement).length > 0 ? { enhancement } : {}),
+  });
+}
+
+function logImportFinished(
+  logger: Logger,
+  method: "upload" | "paths" | "scan",
+  result: { imported: unknown[]; skipped: unknown[]; errors: unknown[] },
+): void {
+  logger.info("import.finished", {
+    method,
+    imported: result.imported.length,
+    skipped: result.skipped.length,
+    failed: result.errors.length,
+  });
 }
 
 function routeId(pathname: string, resource: string): string | null {
@@ -63,21 +110,10 @@ function findTrack(stateTracks: Track[], id: string): Track {
   return track;
 }
 
-function findPlaylist(playlists: Playlist[], id: string): Playlist {
-  const playlist = playlists.find((item) => item.id === id);
-  if (!playlist) throw new HttpError(404, "Playlist not found");
-  return playlist;
-}
-
-function findSchedule(schedules: Schedule[], id: string): Schedule {
-  const schedule = schedules.find((item) => item.id === id);
-  if (!schedule) throw new HttpError(404, "Schedule not found");
-  return schedule;
-}
-
 export async function createApplication(
   options: ApplicationOptions = {},
 ): Promise<Application> {
+  const logger = options.logger ?? createLogger();
   const projectRoot = resolve(import.meta.dir, "..");
   const dataDir = options.dataDir ?? join(projectRoot, "data");
   const distDir = options.distDir ?? join(projectRoot, "dist");
@@ -86,12 +122,15 @@ export async function createApplication(
   const sessionCacheDir = join(dataDir, "session-cache");
   const sessionLibrary = options.sessionLibrary ?? false;
   const store = await StateStore.open(dataDir, sessionLibrary);
+  const history = await PlayHistoryStore.open(dataDir);
+  const temporaryMedia = new TemporaryMediaStore();
   const decoder = createKgmDecoder({
     toolsDir: options.toolsDir ?? join(projectRoot, "tools"),
     envPath: options.decoderPath === undefined
       ? process.env.KGM_DECODER_PATH
       : options.decoderPath,
     platform: options.platform,
+    logger,
   });
   const importer = new LibraryImporter(
     store,
@@ -100,6 +139,19 @@ export async function createApplication(
     sessionLibrary,
   );
   await importer.initialize();
+
+  const decoderStatus = await decoder.status();
+  const decoderFields = {
+    available: decoderStatus.available,
+    platform: decoderStatus.platform,
+    ...(decoderStatus.path ? { decoder: displayFileName(decoderStatus.path) } : {}),
+    reason: decoderStatus.available
+      ? decoderStatus.message
+      : "not found; run 'bun run setup:kgm' or set KGM_DECODER_PATH",
+  };
+  if (decoderStatus.available) logger.info("decoder.status", decoderFields);
+  else logger.warn("decoder.status", decoderFields);
+  logger.info("history.loaded", history.summary());
 
   async function route(request: Request): Promise<Response> {
     const pathname = new URL(request.url).pathname;
@@ -117,14 +169,91 @@ export async function createApplication(
       });
     }
 
+    if (pathname === "/api/diagnostics") {
+      method(request, "POST");
+      const diagnostic = validateDiagnostic(await jsonBody(request, 4_096));
+      logDiagnostic(logger, diagnostic);
+      return new Response(null, { status: 204 });
+    }
+
+    if (pathname === "/api/temporary/open") {
+      method(request, "POST");
+      if (!sessionLibrary) {
+        throw new HttpError(403, "Temporary file access requires session library mode");
+      }
+      const input = requireObject(await jsonBody(request));
+      if (Object.keys(input).some((key) => key !== "filePath")) {
+        throw new HttpError(400, "Unknown temporary file field");
+      }
+      if (typeof input.filePath !== "string") {
+        throw new HttpError(400, "filePath must be a string");
+      }
+      const media = await temporaryMedia.open(input.filePath);
+      logger.info("temporary.open", {
+        fileName: displayFileName(media.fileName),
+        note: "临时打开，不代表已播放",
+      });
+      return Response.json(media);
+    }
+
+    const temporaryMediaId = routeId(pathname, "temporary-media");
+    if (temporaryMediaId !== null) {
+      method(request, "GET", "HEAD");
+      const media = temporaryMedia.get(temporaryMediaId);
+      if (!media) throw new HttpError(404, "Temporary media not found");
+      return mediaFileResponse(request, media.filePath, extname(media.fileName));
+    }
+
+    if (pathname === "/api/history/check") {
+      method(request, "POST");
+      const candidates = validateHistoryCheck(await jsonBody(request));
+      for (const candidate of candidates) {
+        if (typeof candidate !== "string" && candidate.filePath && history.isWhitelisted(candidate.filePath)) {
+          logger.debug("history.whitelistSkipped", {
+            fileName: displayFileName(candidate.fileName),
+          });
+        }
+      }
+      const matches = history.check(candidates);
+      for (const match of matches) {
+        logger.info("history.duplicate", {
+          fileName: displayFileName(match.fileName),
+          matchType: match.matchType,
+          similarity: Number(match.similarity.toFixed(3)),
+          duplicateOf: displayFileName(match.entry.fileName),
+        });
+      }
+      return Response.json({ matches });
+    }
+
+    if (pathname === "/api/history") {
+      method(request, "GET", "POST");
+      if (request.method === "GET") {
+        return Response.json({ entries: history.snapshot() });
+      }
+      const input = validateHistoryEntry(await jsonBody(request));
+      const entry = await history.append(input);
+      logger.info("history.playStarted", {
+        source: entry.source,
+        fileName: displayFileName(entry.fileName),
+        ...(entry.duplicateOf
+          ? { duplicateOf: displayFileName(entry.duplicateOf.fileName) }
+          : {}),
+        note: "浏览器报告播放已开始",
+      });
+      return Response.json({ entry });
+    }
+
     if (pathname === "/api/settings") {
       method(request, "PATCH");
       const body = await jsonBody(request);
+      let patch: SettingsPatch = {};
       const settings = await store.update((state) => {
-        const patch = validateSettingsPatch(body, state.playlists);
+        patch = validateSettingsPatch(body);
         state.settings = { ...state.settings, ...patch };
         return state.settings;
       });
+      logSettingsUpdated(logger, patch);
       return Response.json(settings);
     }
 
@@ -140,7 +269,31 @@ export async function createApplication(
       if (entries.some((entry) => !(entry instanceof File))) {
         throw new HttpError(400, "The files field must contain only files");
       }
-      return Response.json(await importer.importUploads(entries as File[]));
+      logger.info("import.started", { method: "upload", upload: entries.length });
+      const result = await importer.importUploads(entries as File[]);
+      logImportFinished(logger, "upload", result);
+      return Response.json(result);
+    }
+
+    if (pathname === "/api/import/preview") {
+      method(request, "POST");
+      const input = validateImportPreview(await jsonBody(request));
+      if (
+        ("paths" in input || ("path" in input && input.directory !== true)) &&
+        !sessionLibrary
+      ) {
+        throw new HttpError(403, "Direct path preview requires session library mode");
+      }
+      const candidates = await previewImportCandidates(input);
+      const fileNames = [...new Set(candidates.map((candidate) => candidate.fileName))];
+      const previewFields = {
+        method: "folder" in input ? "scan" : "paths",
+        candidates: candidates.length,
+        fileNames: fileNames.length,
+      };
+      if (candidates.length > 0) logger.info("import.preview", previewFields);
+      else logger.debug("import.preview", previewFields);
+      return Response.json({ fileNames, candidates });
     }
 
     if (pathname === "/api/import/paths") {
@@ -167,7 +320,10 @@ export async function createApplication(
         }
         return path.trim();
       });
-      return Response.json(await importer.importPaths(paths));
+      logger.info("import.started", { method: "paths", paths: paths.length });
+      const result = await importer.importPaths(paths);
+      logImportFinished(logger, "paths", result);
+      return Response.json(result);
     }
 
     if (pathname === "/api/scan") {
@@ -179,7 +335,14 @@ export async function createApplication(
       if (typeof input.path !== "string" || input.path.trim() === "") {
         throw new HttpError(400, "path must be a non-empty string");
       }
-      return Response.json(await importer.scanDirectory(input.path.trim()));
+      const directory = input.path.trim();
+      logger.info("import.started", {
+        method: "scan",
+        directory: displayFileName(directory),
+      });
+      const result = await importer.scanDirectory(directory);
+      logImportFinished(logger, "scan", result);
+      return Response.json(result);
     }
 
     if (pathname === "/api/tracks/order") {
@@ -190,6 +353,7 @@ export async function createApplication(
         state.tracks = trackIds.map((id) => findTrack(state.tracks, id));
         return state.tracks;
       });
+      logger.info("track.reordered", { tracks: orderedTracks.length });
       return Response.json(orderedTracks);
     }
 
@@ -197,91 +361,41 @@ export async function createApplication(
     if (trackId !== null) {
       if (request.method === "PATCH") {
         const body = await jsonBody(request);
+        let savedAnalysis: Track["analysis"] | undefined;
         const track = await store.update((state) => {
           const current = findTrack(state.tracks, trackId);
-          Object.assign(current, validateTrackPatch(body));
+          const patch = validateTrackPatch(body);
+          savedAnalysis = patch.analysis;
+          Object.assign(current, patch);
           return current;
         });
+        if (savedAnalysis) {
+          const analysis = savedAnalysis;
+          logger.info("analysis.saved", {
+            trackId: track.id,
+            fileName: displayFileName(track.originalName),
+            algorithm: analysis.algorithm ?? "unspecified",
+            effectiveEnd: analysis.effectiveEnd,
+            integratedLufs: analysis.integratedLufs ?? null,
+            loudnessGainDb: analysis.loudnessGainDb ?? null,
+            truePeakDbtp: analysis.truePeakDbtp ?? null,
+            ...(analysis.audioLogoStart !== undefined && analysis.audioLogoStart !== null
+              ? { audioLogoStart: analysis.audioLogoStart }
+              : {}),
+            shortTermGainPoints: analysis.shortTermGain?.values.length ?? 0,
+            ...(analysis.subsonicHighPassHz !== undefined && analysis.subsonicHighPassHz !== null
+              ? { subsonicHighPassHz: analysis.subsonicHighPassHz }
+              : {}),
+          });
+        }
         return Response.json(track);
       }
       if (request.method === "DELETE") {
+        const track = findTrack(store.snapshot().tracks, trackId);
         await importer.deleteTrack(trackId);
-        return Response.json({ ok: true });
-      }
-      method(request, "PATCH", "DELETE");
-    }
-
-    if (pathname === "/api/playlists") {
-      method(request, "POST");
-      const body = await jsonBody(request);
-      const playlist = await store.update((state) => {
-        const value = validatePlaylistCreate(body, state.tracks);
-        const created: Playlist = {
-          id: randomUUID(),
-          name: value.name,
-          trackIds: value.trackIds,
-          createdAt: new Date().toISOString(),
-        };
-        state.playlists.push(created);
-        return created;
-      });
-      return Response.json(playlist, { status: 201 });
-    }
-
-    const playlistId = routeId(pathname, "playlists");
-    if (playlistId !== null) {
-      if (request.method === "PATCH") {
-        const body = await jsonBody(request);
-        const playlist = await store.update((state) => {
-          const current = findPlaylist(state.playlists, playlistId);
-          Object.assign(current, validatePlaylistPatch(body, state.tracks));
-          return current;
-        });
-        return Response.json(playlist);
-      }
-      if (request.method === "DELETE") {
-        await store.update((state) => {
-          findPlaylist(state.playlists, playlistId);
-          state.playlists = state.playlists.filter((item) => item.id !== playlistId);
-          state.schedules = state.schedules.filter(
-            (schedule) => schedule.playlistId !== playlistId,
-          );
-          if (state.settings.activePlaylistId === playlistId) {
-            state.settings.activePlaylistId = "all";
-          }
-        });
-        return Response.json({ ok: true });
-      }
-      method(request, "PATCH", "DELETE");
-    }
-
-    if (pathname === "/api/schedules") {
-      method(request, "POST");
-      const body = await jsonBody(request);
-      const schedule = await store.update((state) => {
-        const value = validateScheduleCreate(body, state.playlists);
-        const created: Schedule = { id: randomUUID(), ...value };
-        state.schedules.push(created);
-        return created;
-      });
-      return Response.json(schedule, { status: 201 });
-    }
-
-    const scheduleId = routeId(pathname, "schedules");
-    if (scheduleId !== null) {
-      if (request.method === "PATCH") {
-        const body = await jsonBody(request);
-        const schedule = await store.update((state) => {
-          const current = findSchedule(state.schedules, scheduleId);
-          Object.assign(current, validateSchedulePatch(body, state.playlists));
-          return current;
-        });
-        return Response.json(schedule);
-      }
-      if (request.method === "DELETE") {
-        await store.update((state) => {
-          findSchedule(state.schedules, scheduleId);
-          state.schedules = state.schedules.filter((item) => item.id !== scheduleId);
+        logger.info("track.deleted", {
+          trackId,
+          fileName: displayFileName(track.originalName),
         });
         return Response.json({ ok: true });
       }
@@ -317,11 +431,42 @@ export async function createApplication(
   return {
     store,
     async fetch(request: Request): Promise<Response> {
+      const startedAt = performance.now();
+      const pathname = new URL(request.url).pathname;
+      let failure: unknown;
+      let response: Response;
       try {
-        return await route(request);
+        response = await route(request);
       } catch (error) {
-        return errorResponse(error);
+        failure = error;
+        response = errorResponse(error);
       }
+
+      const fields = {
+        method: request.method,
+        path: pathname,
+        status: response.status,
+        durationMs: Math.round((performance.now() - startedAt) * 10) / 10,
+      };
+      if (response.status >= 400) {
+        const message = failure !== undefined
+          ? messageFromError(failure)
+          : response.statusText || `HTTP ${response.status}`;
+        const errorFields = { ...fields, message };
+        if (response.status >= 500) {
+          if (failure !== undefined && !(failure instanceof HttpError)) {
+            logger.error("server.error", errorFields);
+          } else {
+            logger.error("http.request", errorFields);
+          }
+        } else {
+          logger.warn("http.request", errorFields);
+        }
+      } else {
+        // Successful requests are debug-only; media streaming and polling stay quiet by default.
+        logger.debug("http.request", fields);
+      }
+      return response;
     },
   };
 }

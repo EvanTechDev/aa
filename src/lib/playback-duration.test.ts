@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { FadeAnalysis, Track } from "@shared/types";
 import { ENDING_ECHO } from "./ending-echo";
-import { estimatePlaybackDuration } from "./playback-duration";
+import { estimatePlaybackDuration, formatEstimatedCompletion } from "./playback-duration";
 
 function track(id: string, duration: number | null, analysis: Partial<FadeAnalysis> | null = null): Track {
   return {
@@ -58,5 +58,13 @@ describe("当前列表播放总时长", () => {
   test("未知时长会标记待分析，同时保留可估算部分", () => {
     const result = estimatePlaybackDuration([track("a", null), track("b", 10)], 3);
     expect(result).toEqual({ seconds: 10 + ENDING_ECHO.tailSeconds + 3, pending: 1 });
+  });
+
+  test("显示当天、明天和更晚日期的预计完成时刻", () => {
+    const now = new Date(2026, 11, 25, 23, 59, 0);
+    expect(formatEstimatedCompletion(30, now)).toBe("23:59");
+    expect(formatEstimatedCompletion(120, now)).toBe("明天 00:01");
+    expect(formatEstimatedCompletion(3 * 86400, now)).toBe("12月28日 23:59");
+    expect(formatEstimatedCompletion(-1, now)).toBe("23:59");
   });
 });

@@ -2,12 +2,14 @@ import {
   ADAPTIVE_ANALYSIS_ALGORITHM,
   type FadeAnalysis,
   type FadeReason,
-  type Playlist,
-  type Schedule,
   type Settings,
+  type ShortTermGainEnvelope,
   type Track,
 } from "../shared/types.ts";
+import type { HistoryCandidate } from "../shared/history.ts";
+import { isContentHash } from "./content-hash.ts";
 import { HttpError } from "./errors.ts";
+import type { PlayHistoryInput } from "./history.ts";
 
 export interface TrackPatch {
   title?: string;
@@ -19,10 +21,6 @@ export interface TrackPatch {
 }
 
 export type SettingsPatch = Partial<Settings>;
-export type PlaylistPatch = Partial<Pick<Playlist, "name" | "trackIds">>;
-export type SchedulePatch = Partial<
-  Pick<Schedule, "name" | "playlistId" | "days" | "start" | "end" | "enabled">
->;
 
 type Body = Record<string, unknown>;
 
@@ -93,35 +91,35 @@ function booleanValue(value: unknown, field: string): boolean {
   return value;
 }
 
-function validatePlaylistReference(
-  value: unknown,
-  playlists: Playlist[],
-): string {
-  const playlistId = stringValue(value, "playlistId");
-  if (
-    playlistId !== "all" &&
-    !playlists.some((playlist) => playlist.id === playlistId)
-  ) {
-    throw new HttpError(400, "playlistId must be 'all' or an existing playlist");
-  }
-  return playlistId;
-}
-
-export function validateSettingsPatch(
-  input: unknown,
-  playlists: Playlist[],
-): SettingsPatch {
+export function validateSettingsPatch(input: unknown): SettingsPatch {
   const body = requireObject(input);
   const keys = [
     "globalVolume",
     "fadeInSeconds",
     "gapSeconds",
     "mode",
-    "activePlaylistId",
-    "schedulingEnabled",
+    "audioEnhancementEnabled",
+    "shortTermLeveling",
+    "busCompression",
+    "multibandDynamics",
+    "deEsser",
+    "subsonicHighPass",
+    "stereoWidth",
   ] as const;
   rejectUnknownKeys(body, keys);
   const patch: SettingsPatch = {};
+  for (const key of [
+    "audioEnhancementEnabled",
+    "shortTermLeveling",
+    "busCompression",
+    "multibandDynamics",
+    "deEsser",
+    "subsonicHighPass",
+    "stereoWidth",
+  ] as const) {
+    if (key in body) patch[key] = booleanValue(body[key], key);
+  }
+
 
   if ("globalVolume" in body) {
     patch.globalVolume = numberValue(body.globalVolume, "globalVolume", 0, 1);
@@ -138,18 +136,6 @@ export function validateSettingsPatch(
     }
     patch.mode = body.mode;
   }
-  if ("activePlaylistId" in body) {
-    patch.activePlaylistId = validatePlaylistReference(
-      body.activePlaylistId,
-      playlists,
-    );
-  }
-  if ("schedulingEnabled" in body) {
-    patch.schedulingEnabled = booleanValue(
-      body.schedulingEnabled,
-      "schedulingEnabled",
-    );
-  }
   return patch;
 }
 
@@ -160,6 +146,44 @@ const FADE_REASONS = new Set<FadeReason>([
   "trailing-silence",
   "fallback",
 ]);
+
+const MAX_SHORT_TERM_GAIN_VALUES = 32_768;
+
+function shortTermGainValue(value: unknown, effectiveEnd: number): ShortTermGainEnvelope {
+  const body = requireObject(value);
+  const keys = ["stepSeconds", "startAt", "values"] as const;
+  rejectUnknownKeys(body, keys);
+  for (const key of keys) required(body, key);
+  if (!Array.isArray(body.values) || body.values.length === 0) {
+    throw new HttpError(400, "analysis.shortTermGain.values must be a non-empty array");
+  }
+  if (body.values.length > MAX_SHORT_TERM_GAIN_VALUES) {
+    throw new HttpError(
+      400,
+      `analysis.shortTermGain.values must contain no more than ${MAX_SHORT_TERM_GAIN_VALUES} entries`,
+    );
+  }
+  const stepSeconds = numberValue(
+    body.stepSeconds,
+    "analysis.shortTermGain.stepSeconds",
+    0.1,
+    5,
+  );
+  const startAt = numberValue(
+    body.startAt,
+    "analysis.shortTermGain.startAt",
+    0,
+    effectiveEnd,
+  );
+  const values = body.values.map((gain, index) =>
+    numberValue(gain, `analysis.shortTermGain.values[${index}]`, -1.5, 1.5)
+  );
+  const lastValueAt = startAt + (values.length - 1) * stepSeconds;
+  if (!Number.isFinite(lastValueAt) || lastValueAt > effectiveEnd + 1e-6) {
+    throw new HttpError(400, "analysis.shortTermGain extends beyond analysis.effectiveEnd");
+  }
+  return { stepSeconds, startAt, values };
+}
 
 function analysisValue(value: unknown): FadeAnalysis {
   const body = requireObject(value);
@@ -183,6 +207,10 @@ function analysisValue(value: unknown): FadeAnalysis {
     "truePeakDbtp",
     "loudnessRange",
     "loudnessGainDb",
+    "shortTermGain",
+    "subsonicHighPassHz",
+    "audioLogoStart",
+    "audioLogoEnd",
   ]);
   for (const key of requiredKeys) required(body, key);
   if (body.algorithm !== undefined && body.algorithm !== ADAPTIVE_ANALYSIS_ALGORITHM) {
@@ -196,9 +224,10 @@ function analysisValue(value: unknown): FadeAnalysis {
   if (!Number.isFinite(Date.parse(analyzedAt))) {
     throw new HttpError(400, "analysis.analyzedAt must be a valid date");
   }
+  const effectiveEnd = numberValue(body.effectiveEnd, "analysis.effectiveEnd", 0, null);
 
   return {
-    effectiveEnd: numberValue(body.effectiveEnd, "analysis.effectiveEnd", 0, null),
+    effectiveEnd,
     fadeOutSeconds: numberValue(
       body.fadeOutSeconds,
       "analysis.fadeOutSeconds",
@@ -239,6 +268,18 @@ function analysisValue(value: unknown): FadeAnalysis {
     loudnessGainDb: body.loudnessGainDb === undefined
       ? undefined
       : numberValue(body.loudnessGainDb, "analysis.loudnessGainDb", -18, 4),
+    shortTermGain: body.shortTermGain === undefined || body.shortTermGain === null
+      ? body.shortTermGain
+      : shortTermGainValue(body.shortTermGain, effectiveEnd),
+    subsonicHighPassHz: body.subsonicHighPassHz === undefined
+      ? undefined
+      : nullableNumber(body.subsonicHighPassHz, "analysis.subsonicHighPassHz", 20, 20),
+    audioLogoStart: body.audioLogoStart === undefined
+      ? undefined
+      : nullableNumber(body.audioLogoStart, "analysis.audioLogoStart", 0, null),
+    audioLogoEnd: body.audioLogoEnd === undefined
+      ? undefined
+      : nullableNumber(body.audioLogoEnd, "analysis.audioLogoEnd", 0, null),
     reason: body.reason as FadeReason,
     analyzedAt,
     algorithm: body.algorithm === ADAPTIVE_ANALYSIS_ALGORITHM
@@ -306,90 +347,104 @@ export function validateTrackOrder(input: unknown, tracks: Track[]): string[] {
   return trackIds;
 }
 
-export function validatePlaylistCreate(
-  input: unknown,
-  tracks: Track[],
-): Required<PlaylistPatch> {
-  const body = requireObject(input);
-  rejectUnknownKeys(body, ["name", "trackIds"]);
+export const MAX_HISTORY_FILE_NAMES = 100;
+export const MAX_HISTORY_FILE_NAME_LENGTH = 512;
+export const MAX_HISTORY_FILE_PATH_LENGTH = 4_096;
+
+function boundedHistoryString(value: unknown, field: string, maximum: number): string {
+  const result = stringValue(value, field);
+  if (result.length > maximum) {
+    throw new HttpError(400, `${field} must contain no more than ${maximum} characters`);
+  }
+  if (result.includes("\0")) {
+    throw new HttpError(400, `${field} must not contain null characters`);
+  }
+  return result;
+}
+
+function historyContentHash(value: unknown, field: string): string | null {
+  if (value === null) return null;
+  if (!isContentHash(value)) {
+    throw new HttpError(400, `${field} must be a 64-character lowercase SHA-256 hex string or null`);
+  }
+  return value;
+}
+
+function validateHistoryCandidate(value: unknown, index: number): HistoryCandidate {
+  const body = requireObject(value);
+  rejectUnknownKeys(body, ["fileName", "filePath", "contentHash"]);
   return {
-    name: stringValue(required(body, "name"), "name"),
-    trackIds: trackIdsValue(required(body, "trackIds"), tracks),
+    fileName: boundedHistoryString(
+      required(body, "fileName"),
+      `candidates[${index}].fileName`,
+      MAX_HISTORY_FILE_NAME_LENGTH,
+    ),
+    ...(body.filePath === undefined
+      ? {}
+      : {
+          filePath: boundedHistoryString(
+            body.filePath,
+            `candidates[${index}].filePath`,
+            MAX_HISTORY_FILE_PATH_LENGTH,
+          ),
+        }),
+    contentHash: body.contentHash === undefined
+      ? null
+      : historyContentHash(body.contentHash, `candidates[${index}].contentHash`),
   };
 }
 
-export function validatePlaylistPatch(
-  input: unknown,
-  tracks: Track[],
-): PlaylistPatch {
+export function validateHistoryCheck(input: unknown): (string | HistoryCandidate)[] {
   const body = requireObject(input);
-  rejectUnknownKeys(body, ["name", "trackIds"]);
-  const patch: PlaylistPatch = {};
-  if ("name" in body) patch.name = stringValue(body.name, "name");
-  if ("trackIds" in body) {
-    patch.trackIds = trackIdsValue(body.trackIds, tracks);
+  rejectUnknownKeys(body, ["fileNames", "candidates"]);
+  const hasFileNames = "fileNames" in body;
+  const hasCandidates = "candidates" in body;
+  if (hasFileNames === hasCandidates) {
+    throw new HttpError(400, "History check must contain exactly one of fileNames or candidates");
   }
-  return patch;
+
+  const key = hasCandidates ? "candidates" : "fileNames";
+  const values = required(body, key);
+  if (!Array.isArray(values)) {
+    throw new HttpError(400, `${key} must be an array`);
+  }
+  if (values.length > MAX_HISTORY_FILE_NAMES) {
+    throw new HttpError(
+      400,
+      `${key} must contain no more than ${MAX_HISTORY_FILE_NAMES} entries`,
+    );
+  }
+  if (hasCandidates) {
+    return values.map((candidate, index) => validateHistoryCandidate(candidate, index));
+  }
+  return values.map((fileName, index) =>
+    boundedHistoryString(fileName, `fileNames[${index}]`, MAX_HISTORY_FILE_NAME_LENGTH)
+  );
 }
 
-function daysValue(value: unknown): number[] {
-  if (!Array.isArray(value) || value.length === 0) {
-    throw new HttpError(400, "days must be a non-empty array");
-  }
-  const days = value.map((day) => {
-    if (!Number.isInteger(day) || (day as number) < 0 || (day as number) > 6) {
-      throw new HttpError(400, "days must contain integers from 0 through 6");
-    }
-    return day as number;
-  });
-  if (new Set(days).size !== days.length) {
-    throw new HttpError(400, "days must not contain duplicates");
-  }
-  return days;
-}
-
-function timeValue(value: unknown, field: string): string {
-  const time = stringValue(value, field);
-  if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time)) {
-    throw new HttpError(400, `${field} must use 24-hour HH:mm format`);
-  }
-  return time;
-}
-
-export function validateScheduleCreate(
-  input: unknown,
-  playlists: Playlist[],
-): Required<SchedulePatch> {
+export function validateHistoryEntry(input: unknown): PlayHistoryInput {
   const body = requireObject(input);
-  const keys = ["name", "playlistId", "days", "start", "end", "enabled"] as const;
-  rejectUnknownKeys(body, keys);
-  for (const key of keys) required(body, key);
+  rejectUnknownKeys(body, ["fileName", "filePath", "source", "contentHash"]);
+  const source = required(body, "source");
+  if (source !== "playlist" && source !== "temporary") {
+    throw new HttpError(400, "source must be playlist or temporary");
+  }
   return {
-    name: stringValue(body.name, "name"),
-    playlistId: validatePlaylistReference(body.playlistId, playlists),
-    days: daysValue(body.days),
-    start: timeValue(body.start, "start"),
-    end: timeValue(body.end, "end"),
-    enabled: booleanValue(body.enabled, "enabled"),
+    fileName: boundedHistoryString(
+      required(body, "fileName"),
+      "fileName",
+      MAX_HISTORY_FILE_NAME_LENGTH,
+    ),
+    filePath: boundedHistoryString(
+      required(body, "filePath"),
+      "filePath",
+      MAX_HISTORY_FILE_PATH_LENGTH,
+    ),
+    source,
+    contentHash: body.contentHash === undefined
+      ? null
+      : historyContentHash(body.contentHash, "contentHash"),
   };
-}
-
-export function validateSchedulePatch(
-  input: unknown,
-  playlists: Playlist[],
-): SchedulePatch {
-  const body = requireObject(input);
-  rejectUnknownKeys(body, ["name", "playlistId", "days", "start", "end", "enabled"]);
-  const patch: SchedulePatch = {};
-  if ("name" in body) patch.name = stringValue(body.name, "name");
-  if ("playlistId" in body) {
-    patch.playlistId = validatePlaylistReference(body.playlistId, playlists);
-  }
-  if ("days" in body) patch.days = daysValue(body.days);
-  if ("start" in body) patch.start = timeValue(body.start, "start");
-  if ("end" in body) patch.end = timeValue(body.end, "end");
-  if ("enabled" in body) patch.enabled = booleanValue(body.enabled, "enabled");
-  return patch;
 }
 
 export function parseAudioFileName(originalName: string): {

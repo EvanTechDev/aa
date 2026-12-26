@@ -1,183 +1,233 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, RefreshCw } from "lucide-react";
-import type { Settings } from "@shared/types";
-import { AppHeader, type Page } from "@/components/app-header";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { HistoryCandidate, PlayHistoryEntry } from "@shared/history";
+import type { Settings, Track } from "@shared/types";
+import { AppHeader } from "@/components/app-header";
+import type { Page } from "@/components/app-header";
+import { HistoryPage } from "@/components/history-page";
 import { LibraryPage } from "@/components/library-page";
-import { SchedulesPage } from "@/components/schedules-page";
 import { StudioPage } from "@/components/studio-page";
+import { TemporaryPlayerCard } from "@/components/temporary-player-card";
 import { Button } from "@/components/ui/button";
 import { useAudioAnalysis } from "@/hooks/use-audio-analysis";
 import { useBroadcastPlayer } from "@/hooks/use-broadcast-player";
+import { useDuplicateConfirmation } from "@/hooks/use-duplicate-confirmation";
 import { useRadioState } from "@/hooks/use-radio-state";
-import { getActiveSchedule } from "@/lib/schedule";
+import { useTemporaryPlayer } from "@/hooks/use-temporary-player";
+import { api } from "@/lib/api";
+import { errorMessage } from "@/lib/error-message";
+import { appendHistoryEntry, historyInputForTrack } from "@/lib/play-history";
+import { isDesktopApp } from "@/lib/runtime";
 
+const EMPTY_TRACKS: Track[] = [];
 const DEFAULT_SETTINGS: Settings = {
   globalVolume: 0.8,
   fadeInSeconds: 3,
   gapSeconds: 3,
+  audioEnhancementEnabled: true,
+  shortTermLeveling: false,
+  busCompression: false,
+  multibandDynamics: false,
+  deEsser: false,
+  subsonicHighPass: false,
+  stereoWidth: false,
   mode: "loop",
-  activePlaylistId: "all",
-  schedulingEnabled: true,
 };
 
 export default function App() {
   const [page, setPage] = useState<Page>("studio");
-  const [pageError, setPageError] = useState<string | null>(null);
-  const [clock, setClock] = useState(new Date());
-  const {
-    state,
-    decoder,
-    loading,
-    error,
-    refresh,
-    updateSettings,
-    acceptAnalysis,
-  } = useRadioState();
-  const tracks = useMemo(() => state?.tracks ?? [], [state]);
-  const playlists = useMemo(() => state?.playlists ?? [], [state]);
-  const schedules = useMemo(() => state?.schedules ?? [], [state]);
+  const [historyEntries, setHistoryEntries] = useState<PlayHistoryEntry[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(true);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const { state, loading, error, refresh, decoder, updateSettings, acceptAnalysis } = useRadioState();
+  const tracks = state?.tracks ?? EMPTY_TRACKS;
   const settings = state?.settings ?? DEFAULT_SETTINGS;
   const analyze = useAudioAnalysis(tracks, true, acceptAnalysis);
-  const queue = useMemo(() => {
-    if (settings.activePlaylistId === "all") return tracks;
-    const playlist = playlists.find((item) => item.id === settings.activePlaylistId);
-    if (!playlist) return tracks;
-    return playlist.trackIds
-      .map((id) => tracks.find((track) => track.id === id))
-      .filter((track): track is (typeof tracks)[number] => Boolean(track));
-  }, [playlists, settings.activePlaylistId, tracks]);
-  const player = useBroadcastPlayer(queue, settings, analyze);
-  const scheduleControlledRef = useRef(false);
-  const previousPlaylistRef = useRef<string | null>(null);
 
-  const activeSchedule = settings.schedulingEnabled
-    ? getActiveSchedule(schedules, clock)
-    : null;
-  const activeScheduleId = activeSchedule?.id ?? null;
-  const scheduledPlaylistId = activeSchedule?.playlistId ?? null;
-  const automationRunning = player.status === "playing"
-    || player.status === "gap"
-    || player.status === "analyzing";
+  const appendHistory = useCallback((entry: PlayHistoryEntry) => {
+    setHistoryEntries((current) => appendHistoryEntry(current, entry));
+  }, []);
 
-  useEffect(() => {
-    const timer = setInterval(() => setClock(new Date()), 30_000);
-    return () => clearInterval(timer);
+  const recordPlaylistPlayback = useCallback(async (track: Track) => {
+    try {
+      const entry = await api.logPlayback(historyInputForTrack(track));
+      appendHistory(entry);
+    } catch (cause) {
+      setNotice(`播放记录保存失败：${errorMessage(cause, "未知错误")}`);
+    }
+  }, [appendHistory]);
+
+  const player = useBroadcastPlayer(tracks, settings, analyze, recordPlaylistPlayback);
+  const temporaryPlayer = useTemporaryPlayer(appendHistory);
+  const duplicates = useDuplicateConfirmation();
+  const enabledRef = useRef(player.enabled);
+  const temporaryQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const initialFilesRequestedRef = useRef(false);
+  enabledRef.current = player.enabled;
+
+  const refreshHistory = useCallback(async () => {
+    setHistoryLoading(true);
+    try {
+      const result = await api.history();
+      setHistoryEntries(result.entries);
+      setHistoryError(null);
+    } catch (cause) {
+      setHistoryError(`播放记录读取失败：${errorMessage(cause, "无法连接本地播放服务")}`);
+    } finally {
+      setHistoryLoading(false);
+    }
   }, []);
 
   useEffect(() => {
-    if (!state) return;
-    if (scheduledPlaylistId) {
-      scheduleControlledRef.current = true;
-      if (settings.activePlaylistId !== scheduledPlaylistId) {
-        void updateSettings({ activePlaylistId: scheduledPlaylistId }).catch((cause) => {
-          setPageError(cause instanceof Error ? cause.message : "节目单切换失败");
-        });
-      }
-    } else if (scheduleControlledRef.current) {
-      scheduleControlledRef.current = false;
-      if (settings.activePlaylistId !== "all") {
-        void updateSettings({ activePlaylistId: "all" }).catch(() => undefined);
-      }
-    }
-  }, [activeScheduleId, scheduledPlaylistId, settings.activePlaylistId, state, updateSettings]);
+    void refreshHistory();
+  }, [refreshHistory]);
 
   useEffect(() => {
-    if (!state) return;
-    if (previousPlaylistRef.current === null) {
-      previousPlaylistRef.current = settings.activePlaylistId;
-      return;
-    }
-    if (previousPlaylistRef.current !== settings.activePlaylistId) {
-      previousPlaylistRef.current = settings.activePlaylistId;
-      if (automationRunning && queue[0]) void player.playTrack(queue[0]);
-    }
-  }, [automationRunning, queue, settings.activePlaylistId, state]);
+    if (page === "history") void refreshHistory();
+  }, [page, refreshHistory]);
 
-  const onSettings = async (patch: Partial<Settings>) => {
-    setPageError(null);
-    try {
-      await updateSettings(patch);
-    } catch (cause) {
-      setPageError(cause instanceof Error ? cause.message : "设置保存失败");
-      throw cause;
+  const processTemporaryPaths = useCallback(async (paths: string[]) => {
+    const candidates: (HistoryCandidate & { filePath: string })[] = [];
+    for (const filePath of paths) {
+      try {
+        const preview = await api.previewImportPaths([filePath]);
+        if (preview.candidates.length === 0) {
+          setNotice(`无法临时播放：${filePath} 不是支持的音频或 MP4 文件`);
+          continue;
+        }
+        candidates.push({ filePath, ...preview.candidates[0] });
+      } catch (cause) {
+        setNotice(`临时文件预检失败：${errorMessage(cause, "未知错误")}`);
+      }
     }
-  };
+    if (candidates.length === 0) return;
+    if (!await duplicates.confirm(candidates, "temporary")) return;
 
-  if (loading) {
-    return (
-      <main className="flex min-h-screen items-center justify-center p-6">
-        <div className="text-center">
-          <span className="mx-auto mb-4 flex size-12 items-center justify-center rounded-xl bg-primary text-primary-foreground"><RefreshCw className="size-5 animate-spin" /></span>
-          <p className="text-lg font-semibold">正在加载播放器</p>
-          <p className="mt-1 text-sm text-muted-foreground">读取本地曲库与播出规则</p>
-        </div>
-      </main>
-    );
-  }
+    player.stop();
+    setPage("studio");
+    for (const candidate of candidates) {
+      await temporaryPlayer.open(candidate.filePath);
+    }
+  }, [duplicates.confirm, player.stop, temporaryPlayer.open]);
 
-  if (!state) {
-    return (
-      <main className="flex min-h-screen items-center justify-center p-6">
-        <div className="max-w-md rounded-xl border border-destructive/25 bg-card p-6 text-center shadow-card">
-          <AlertCircle className="mx-auto mb-3 size-8 text-destructive" />
-          <h1 className="text-lg font-semibold">无法连接本地播放服务</h1>
-          <p className="mt-2 text-sm leading-6 text-muted-foreground">{error ?? "请确认 Bun 服务已经启动。"}</p>
-          <p className="mt-3 rounded-lg bg-secondary p-3 font-mono text-xs">bun run dev</p>
-          <Button className="mt-4" onClick={() => void refresh()}><RefreshCw />重新连接</Button>
-        </div>
-      </main>
-    );
+  const enqueueTemporaryPaths = useCallback((paths: string[]) => {
+    if (paths.length === 0) return;
+    temporaryQueueRef.current = temporaryQueueRef.current
+      .then(() => processTemporaryPaths(paths))
+      .catch((cause) => {
+        setNotice(`临时文件打开失败：${errorMessage(cause, "未知错误")}`);
+      });
+  }, [processTemporaryPaths]);
+
+  useEffect(() => {
+    if (!isDesktopApp()) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+
+    const register = async () => {
+      try {
+        const [{ invoke }, { listen }] = await Promise.all([
+          import("@tauri-apps/api/core"),
+          import("@tauri-apps/api/event"),
+        ]);
+        if (!active) return;
+        const stopListening = await listen<string[]>("open-files", (event) => {
+          if (active) enqueueTemporaryPaths(event.payload);
+        });
+        if (!active) {
+          stopListening();
+          return;
+        }
+        unlisten = stopListening;
+
+        if (!initialFilesRequestedRef.current) {
+          initialFilesRequestedRef.current = true;
+          const paths = await invoke<string[]>("take_pending_files");
+          enqueueTemporaryPaths(paths);
+        }
+      } catch (cause) {
+        if (active) setNotice(`文件关联初始化失败：${errorMessage(cause, "未知错误")}`);
+      }
+    };
+
+    void register();
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [enqueueTemporaryPaths]);
+
+  useEffect(() => {
+    if (!state || !enabledRef.current) return;
+    const current = state.tracks.find((track) => track.id === player.currentTrackId);
+    if (current) return;
+    if (state.tracks.length === 0 || player.status === "gap") {
+      player.stop();
+    } else if (player.status !== "idle") {
+      void player.playTrack(state.tracks[0]);
+    }
+  }, [state?.tracks]);
+
+  if (loading && !state) {
+    return <div className="flex min-h-screen items-center justify-center bg-background text-sm text-muted-foreground">播放器载入中…</div>;
   }
 
   return (
-    <div className="min-h-screen">
+    <div className="min-h-screen bg-background text-foreground">
       <AppHeader page={page} onPage={setPage} decoder={decoder} />
-      <main className="mx-auto max-w-[1500px] px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
-        {pageError || error ? (
-          <div role="alert" className="mb-5 flex items-center gap-2 rounded-xl border border-destructive/25 bg-destructive/5 px-4 py-3 text-sm text-destructive">
-            <AlertCircle className="size-4 shrink-0" />{pageError ?? error}
-          </div>
+      <main className="mx-auto max-w-6xl px-4 py-5 sm:px-6 sm:py-8">
+        {error ? <div className="mb-4 rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm text-destructive">{error}<button className="ml-3 underline" onClick={() => void refresh()}>重试</button></div> : null}
+        {notice ? <div role="status" className="mb-4 rounded-lg border border-border bg-muted/50 px-4 py-3 text-sm">{notice}</div> : null}
+
+        {page === "studio" && (temporaryPlayer.current || temporaryPlayer.status !== "idle") ? (
+          <TemporaryPlayerCard
+            {...temporaryPlayer}
+            onPause={temporaryPlayer.pause}
+            onResume={temporaryPlayer.resume}
+            onStop={temporaryPlayer.stop}
+            onSeek={temporaryPlayer.seek}
+            onToggleRepeat={temporaryPlayer.toggleRepeat}
+          />
         ) : null}
+
         {page === "studio" ? (
           <StudioPage
             tracks={tracks}
-            queue={queue}
-            playlists={playlists}
-            schedules={schedules}
+            queue={tracks}
             settings={settings}
             player={player}
-            onSettings={onSettings}
+            onSettings={updateSettings}
           />
-        ) : null}
-        {page === "library" ? (
+        ) : page === "library" ? (
           <LibraryPage
             tracks={tracks}
-            playlists={playlists}
             settings={settings}
             decoder={decoder}
             onRefresh={refresh}
-            onSettings={onSettings}
-            onPlay={async (track) => {
-              await player.playTrack(track);
-              setPage("studio");
-            }}
-            onOpenStudio={() => setPage("studio")}
+            onPlay={player.playTrack}
           />
-        ) : null}
-        {page === "schedules" ? (
-          <SchedulesPage
-            schedules={schedules}
-            playlists={playlists}
-            settings={settings}
-            onSettings={onSettings}
-            onChange={refresh}
-          />
-        ) : null}
+        ) : (
+          <div className="mx-auto max-w-4xl">
+            <div className="mb-5 flex items-center justify-between gap-4">
+              <p className="text-xs text-muted-foreground">日志永久保存在本机，未听完或停止也会保留。</p>
+              <Button variant="outline" size="sm" onClick={() => void refreshHistory()} disabled={historyLoading}>
+                {historyLoading ? "刷新中…" : "刷新"}
+              </Button>
+            </div>
+            {historyError ? (
+              <div role="alert" className="mb-4 rounded-lg border border-destructive/25 bg-destructive/5 px-4 py-3 text-sm text-destructive">
+                {historyError}<button className="ml-3 underline" onClick={() => void refreshHistory()}>重试</button>
+              </div>
+            ) : null}
+            {historyLoading && historyEntries.length === 0 ? (
+              <p className="rounded-xl border border-dashed border-border px-6 py-14 text-center text-sm text-muted-foreground">播放记录载入中…</p>
+            ) : (
+              <HistoryPage entries={historyEntries} />
+            )}
+          </div>
+        )}
       </main>
-      <footer className="mx-auto flex max-w-[1500px] flex-col gap-1 px-4 pb-6 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between sm:px-6 lg:px-8">
-        <span>声音只在此控制台打开时播出；建议使用固定窗口并关闭系统自动休眠。</span>
-        <span className="font-mono">Bun · local-first · v0.1.0</span>
-      </footer>
+      {duplicates.dialog}
     </div>
   );
 }

@@ -1,37 +1,35 @@
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
   FolderInput,
   GripVertical,
-  ListPlus,
-  Pencil,
   Play,
   Plus,
   Search,
   Trash2,
 } from "lucide-react";
-import type { DecoderStatus, ImportResult, Playlist, Settings, Track } from "@shared/types";
-import { api } from "@/lib/api";
+import type { DecoderStatus, ImportResult, Settings, Track } from "@shared/types";
+import { api, historyCandidateForUpload } from "@/lib/api";
 import { isDesktopApp } from "@/lib/runtime";
 import { errorMessage } from "@/lib/error-message";
-import { estimatePlaybackDuration } from "@/lib/playback-duration";
+import { useDuplicateConfirmation } from "@/hooks/use-duplicate-confirmation";
+import { estimatePlaybackDuration, formatEstimatedCompletion } from "@/lib/playback-duration";
 import { reorderTrackIds } from "@/lib/playlist-order";
 import { cn, formatTime } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { Slider } from "@/components/ui/slider";
+
+const IMPORT_FILE_EXTENSIONS = ["mp3", "wav", "ogg", "flac", "m4a", "aac", "opus", "mp4", "kgm"] as const;
+const IMPORT_FILE_ACCEPT = IMPORT_FILE_EXTENSIONS.map((extension) => `.${extension}`).join(",");
 
 interface LibraryPageProps {
   tracks: Track[];
-  playlists: Playlist[];
   settings: Settings;
   decoder: DecoderStatus | null;
   onRefresh: () => Promise<void>;
-  onSettings: (patch: Partial<Settings>) => Promise<void>;
   onPlay: (track: Track) => Promise<void>;
-  onOpenStudio: () => void;
 }
 
 function ImportDialog({ decoder, onRefresh }: Pick<LibraryPageProps, "decoder" | "onRefresh">) {
@@ -41,23 +39,95 @@ function ImportDialog({ decoder, onRefresh }: Pick<LibraryPageProps, "decoder" |
   const [busy, setBusy] = useState<"upload" | "scan" | null>(null);
   const [result, setResult] = useState<ImportResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [nativeDragActive, setNativeDragActive] = useState(false);
+  const duplicates = useDuplicateConfirmation();
   const fileRef = useRef<HTMLInputElement>(null);
+  const busyRef = useRef(busy);
 
-  const finish = async (next: ImportResult) => {
+  const finish = useCallback(async (next: ImportResult) => {
     setResult(next);
     await onRefresh();
     if (fileRef.current) fileRef.current.value = "";
-  };
+  }, [onRefresh]);
+
+  useEffect(() => {
+    busyRef.current = busy;
+  }, [busy]);
+
+  const importNativePaths = useCallback(async (paths: string[]) => {
+    if (paths.length === 0) return;
+    setOpen(true);
+    if (busyRef.current !== null) {
+      setError("已有导入任务正在进行，请完成后再拖入文件。");
+      return;
+    }
+    busyRef.current = "upload";
+    setBusy("upload");
+    setError(null);
+    try {
+      const preview = await api.previewImportPaths(paths);
+      if (!await duplicates.confirm(preview.candidates, "import")) return;
+      await finish(await api.importPaths(paths));
+    } catch (cause) {
+      setError(`读取本地文件失败：${errorMessage(cause, "未知错误")}`);
+    } finally {
+      busyRef.current = null;
+      setBusy(null);
+    }
+  }, [duplicates.confirm, finish]);
+
+  useEffect(() => {
+    if (!desktop) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+
+    const register = async () => {
+      try {
+        const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+        const stop = await getCurrentWebview().onDragDropEvent(({ payload }) => {
+          if (!active) return;
+          if (payload.type === "enter") {
+            setNativeDragActive(payload.paths.length > 0);
+          } else if (payload.type === "leave") {
+            setNativeDragActive(false);
+          } else if (payload.type === "drop") {
+            setNativeDragActive(false);
+            void importNativePaths(payload.paths);
+          }
+        });
+        if (active) unlisten = stop;
+        else stop();
+      } catch (cause) {
+        if (active) {
+          setOpen(true);
+          setError(`启用文件拖入失败：${errorMessage(cause, "未知错误")}`);
+        }
+      }
+    };
+
+    void register();
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [desktop, importNativePaths]);
 
   const upload = async (files: FileList | null) => {
     if (!files?.length) return;
     setBusy("upload");
     setError(null);
     try {
-      await finish(await api.upload(files));
+      const selectedFiles = Array.from(files);
+      const candidates = [];
+      for (const file of selectedFiles) {
+        candidates.push(await historyCandidateForUpload(file));
+      }
+      if (!await duplicates.confirm(candidates, "import")) return;
+      await finish(await api.upload(selectedFiles));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "上传失败");
     } finally {
+      if (fileRef.current) fileRef.current.value = "";
       setBusy(null);
     }
   };
@@ -67,6 +137,8 @@ function ImportDialog({ decoder, onRefresh }: Pick<LibraryPageProps, "decoder" |
     setBusy("scan");
     setError(null);
     try {
+      const preview = await api.previewImport(folder.trim(), true);
+      if (!await duplicates.confirm(preview.candidates, "import")) return;
       await finish(await api.scan(folder.trim()));
       setFolder("");
     } catch (cause) {
@@ -77,6 +149,7 @@ function ImportDialog({ decoder, onRefresh }: Pick<LibraryPageProps, "decoder" |
   };
 
   const chooseNative = async (directory: boolean) => {
+    busyRef.current = directory ? "scan" : "upload";
     setBusy(directory ? "scan" : "upload");
     setError(null);
     try {
@@ -85,26 +158,32 @@ function ImportDialog({ decoder, onRefresh }: Pick<LibraryPageProps, "decoder" |
         ? { directory: true, multiple: false, title: "选择音乐文件夹" }
         : {
             multiple: true,
-            title: "选择音频文件",
-            filters: [{ name: "音频", extensions: ["mp3", "wav", "ogg", "flac", "m4a", "aac", "opus", "kgm"] }],
+            title: "选择音频或 MP4 文件",
+            filters: [{ name: "音频与 MP4", extensions: [...IMPORT_FILE_EXTENSIONS] }],
           });
       const paths = selection === null ? [] : Array.isArray(selection) ? selection : [selection];
       if (paths.length === 0) return;
+      const preview = directory
+        ? await api.previewImport(paths[0], true)
+        : await api.previewImportPaths(paths);
+      if (!await duplicates.confirm(preview.candidates, "import")) return;
       await finish(directory ? await api.scan(paths[0]) : await api.importPaths(paths));
     } catch (cause) {
       setError(`读取本地文件失败：${errorMessage(cause, "未知错误")}`);
     } finally {
+      busyRef.current = null;
       setBusy(null);
     }
   };
 
   return (
+    <>
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild><Button><Plus />导入音乐</Button></DialogTrigger>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>导入音乐</DialogTitle>
-          <DialogDescription>{desktop ? "直接读取本地文件，曲目仅在本次运行保留。" : "上传音频，或展开下方选项扫描文件夹。"}</DialogDescription>
+          <DialogDescription>{desktop ? "直接读取本地文件，播放列表仅在本次运行保留。" : "上传音频或 MP4，也可以展开下方选项扫描文件夹。"}</DialogDescription>
         </DialogHeader>
         <div className="space-y-5 py-2">
           {desktop ? (
@@ -115,7 +194,7 @@ function ImportDialog({ decoder, onRefresh }: Pick<LibraryPageProps, "decoder" |
               <Button variant="outline" onClick={() => void chooseNative(true)} disabled={busy !== null}>
                 <FolderInput />{busy === "scan" ? "读取中…" : "选择文件夹"}
               </Button>
-              <p className="text-xs text-muted-foreground sm:col-span-2">普通音频不复制，移除曲目不会删除源文件。</p>
+              <p className="text-xs text-muted-foreground sm:col-span-2">普通音频和 MP4 不复制，从播放列表移除不会删除源文件。</p>
             </div>
           ) : (
             <>
@@ -124,8 +203,8 @@ function ImportDialog({ decoder, onRefresh }: Pick<LibraryPageProps, "decoder" |
                   <span>选择音频文件</span>
                   {busy === "upload" ? <span className="text-xs font-normal text-muted-foreground">正在导入…</span> : null}
                 </label>
-                <Input ref={fileRef} type="file" multiple accept=".mp3,.wav,.ogg,.flac,.m4a,.aac,.opus,.kgm" onChange={(event) => void upload(event.target.files)} disabled={busy !== null} />
-                <p className="text-xs text-muted-foreground">支持常见音频格式，单个文件不超过 200 MB。</p>
+                <Input ref={fileRef} type="file" multiple accept={IMPORT_FILE_ACCEPT} onChange={(event) => void upload(event.target.files)} disabled={busy !== null} />
+                <p className="text-xs text-muted-foreground">支持常见音频及 MP4，单个文件不超过 200 MB。</p>
               </div>
 
               <details className="border-t border-border pt-4">
@@ -165,98 +244,47 @@ function ImportDialog({ decoder, onRefresh }: Pick<LibraryPageProps, "decoder" |
         </div>
         <DialogFooter><Button variant="outline" onClick={() => setOpen(false)}>完成</Button></DialogFooter>
       </DialogContent>
-    </Dialog>
-  );
-}
-
-function TrackEditor({ track, settings, onRefresh }: { track: Track; settings: Settings; onRefresh: () => Promise<void> }) {
-  const [open, setOpen] = useState(false);
-  const [title, setTitle] = useState(track.title);
-  const [artist, setArtist] = useState(track.artist);
-  const [overrideVolume, setOverrideVolume] = useState(track.volume !== null);
-  const [volume, setVolume] = useState(track.volume ?? settings.globalVolume);
-  const [fadeIn, setFadeIn] = useState(String(track.fadeInSeconds ?? ""));
-  const [error, setError] = useState<string | null>(null);
-
-  const save = async () => {
-    setError(null);
-    try {
-      await api.updateTrack(track.id, {
-        title: title.trim() || track.originalName,
-        artist: artist.trim(),
-        volume: overrideVolume ? volume : null,
-        fadeInSeconds: fadeIn.trim() ? Number(fadeIn) : null,
-      });
-      await onRefresh();
-      setOpen(false);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "保存失败");
-    }
-  };
-
-  return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger asChild><Button variant="ghost" size="icon" aria-label={`编辑${track.title}`}><Pencil /></Button></DialogTrigger>
-      <DialogContent>
-        <DialogHeader><DialogTitle>编辑歌曲</DialogTitle><DialogDescription>修改歌曲信息，或展开调整播放。</DialogDescription></DialogHeader>
-        <div className="space-y-4">
-          <label className="block space-y-1.5 text-sm"><span className="text-muted-foreground">标题</span><Input value={title} onChange={(event) => setTitle(event.target.value)} maxLength={200} /></label>
-          <label className="block space-y-1.5 text-sm"><span className="text-muted-foreground">艺术家</span><Input value={artist} onChange={(event) => setArtist(event.target.value)} maxLength={200} /></label>
-
-          <details className="rounded-lg border border-border px-4 py-3">
-            <summary className="w-fit cursor-pointer rounded-md text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring/30">音量与淡入</summary>
-            <div className="mt-4 space-y-5 border-t border-border pt-4">
-              <div>
-                <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={overrideVolume} onChange={(event) => setOverrideVolume(event.target.checked)} className="size-4 accent-primary" />使用单曲音量</label>
-                {overrideVolume ? (
-                  <div className="mt-4 flex items-center gap-3"><Slider value={[volume * 100]} max={100} onValueChange={([value]) => setVolume(value / 100)} /><span className="w-12 text-xs tabular-nums">{Math.round(volume * 100)}%</span></div>
-                ) : <p className="mt-2 text-xs text-muted-foreground">跟随全局音量</p>}
-              </div>
-              <label className="block space-y-1.5 text-sm">
-                <span className="text-muted-foreground">淡入秒数</span>
-                <Input type="number" min={0} max={30} step={0.5} value={fadeIn} onChange={(event) => setFadeIn(event.target.value)} placeholder="自动" />
-                <span className="block text-xs text-muted-foreground">留空自动匹配歌曲开头</span>
-              </label>
-              <p className="text-xs leading-5 text-muted-foreground">
-                {track.analysis ? "音量、开头和结尾会自动优化。" : "首次播放时会自动优化音量、开头和结尾。"}
-              </p>
-            </div>
-          </details>
-          {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
+      {nativeDragActive ? (
+        <div role="status" className="pointer-events-none fixed inset-3 z-[60] flex items-center justify-center rounded-xl border-2 border-dashed border-foreground bg-background/95">
+          <p className="text-sm font-medium">松开以导入音频或 MP4</p>
         </div>
-        <DialogFooter><Button variant="outline" onClick={() => setOpen(false)}>取消</Button><Button onClick={() => void save()}>保存</Button></DialogFooter>
-      </DialogContent>
+      ) : null}
     </Dialog>
+    {duplicates.dialog}
+    </>
   );
 }
 
-export function LibraryPage({ tracks, playlists, settings, decoder, onRefresh, onSettings, onPlay, onOpenStudio }: LibraryPageProps) {
+export function LibraryPage({
+  tracks,
+  settings,
+  decoder,
+  onRefresh,
+  onPlay,
+}: LibraryPageProps) {
   const desktop = isDesktopApp();
-  const [selectedId, setSelectedId] = useState("all");
   const [query, setQuery] = useState("");
-  const [newPlaylist, setNewPlaylist] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
-  const selected = playlists.find((playlist) => playlist.id === selectedId) ?? null;
-  const canReorder = selected !== null || tracks.length > 1;
-  const visibleTracks = useMemo(() => selected
-    ? selected.trackIds.map((id) => tracks.find((track) => track.id === id)).filter((track): track is Track => Boolean(track))
-    : tracks, [selected, tracks]);
+  const canReorder = tracks.length > 1;
   const trackPositions = useMemo(
-    () => new Map(visibleTracks.map((track, index) => [track.id, index])),
-    [visibleTracks],
+    () => new Map(tracks.map((track, index) => [track.id, index])),
+    [tracks],
   );
   const selectedTracks = useMemo(() => {
     const normalized = query.trim().toLowerCase();
     return normalized
-      ? visibleTracks.filter((track) => `${track.title} ${track.artist}`.toLowerCase().includes(normalized))
-      : visibleTracks;
-  }, [query, visibleTracks]);
+      ? tracks.filter((track) => `${track.title} ${track.artist}`.toLowerCase().includes(normalized))
+      : tracks;
+  }, [query, tracks]);
   const durationSummary = useMemo(
-    () => estimatePlaybackDuration(visibleTracks, settings.gapSeconds),
-    [settings.gapSeconds, visibleTracks],
+    () => estimatePlaybackDuration(tracks, settings.gapSeconds),
+    [settings.gapSeconds, tracks],
   );
+  const estimatedCompletion = durationSummary.pending === 0 && tracks.length > 0
+    ? formatEstimatedCompletion(durationSummary.seconds)
+    : null;
 
   const run = async (action: () => Promise<unknown>) => {
     setError(null);
@@ -268,32 +296,13 @@ export function LibraryPage({ tracks, playlists, settings, decoder, onRefresh, o
     }
   };
 
-  const createPlaylist = () => run(async () => {
-    if (!newPlaylist.trim()) return;
-    await api.createPlaylist(newPlaylist.trim());
-    setNewPlaylist("");
-  });
-
-  const addToPlaylist = (track: Track, playlistId: string) => {
-    if (!playlistId) return;
-    const playlist = playlists.find((item) => item.id === playlistId);
-    if (playlist && !playlist.trackIds.includes(track.id)) {
-      void run(() => api.updatePlaylist(playlist.id, { trackIds: [...playlist.trackIds, track.id] }));
-    }
-  };
-
-  const updateOrder = (trackIds: string[]) => selected
-    ? api.updatePlaylist(selected.id, { trackIds })
-    : api.updateTrackOrder(trackIds);
-
   const move = (trackId: string, direction: -1 | 1) => {
-    const currentIds = selected ? selected.trackIds : tracks.map((track) => track.id);
-    const index = currentIds.indexOf(trackId);
+    const trackIds = tracks.map((track) => track.id);
+    const index = trackIds.indexOf(trackId);
     const target = index + direction;
-    if (index < 0 || target < 0 || target >= currentIds.length) return;
-    const trackIds = [...currentIds];
+    if (index < 0 || target < 0 || target >= trackIds.length) return;
     [trackIds[index], trackIds[target]] = [trackIds[target], trackIds[index]];
-    void run(() => updateOrder(trackIds));
+    void run(() => api.updateTrackOrder(trackIds));
   };
 
   const reorder = (targetId: string) => {
@@ -301,10 +310,10 @@ export function LibraryPage({ tracks, playlists, settings, decoder, onRefresh, o
     const sourceId = draggedId;
     setDraggedId(null);
     setDragOverId(null);
-    const currentIds = selected ? selected.trackIds : tracks.map((track) => track.id);
+    const currentIds = tracks.map((track) => track.id);
     const trackIds = reorderTrackIds(currentIds, sourceId, targetId);
     if (trackIds === currentIds) return;
-    void run(() => updateOrder(trackIds));
+    void run(() => api.updateTrackOrder(trackIds));
   };
 
   return (
@@ -312,45 +321,12 @@ export function LibraryPage({ tracks, playlists, settings, decoder, onRefresh, o
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
         <div>
           <h1 className="font-display text-2xl font-semibold">曲库</h1>
-          <p className="mt-1 text-sm text-muted-foreground">{tracks.length} 首音乐 · {playlists.length} 个列表{desktop ? " · 仅本次运行" : ""}</p>
+          <p className="mt-1 text-sm text-muted-foreground">{tracks.length} 首音乐{desktop ? " · 仅本次运行" : ""}</p>
         </div>
         <ImportDialog decoder={decoder} onRefresh={onRefresh} />
       </div>
 
-      <div className="grid gap-6 lg:grid-cols-[220px_minmax(0,1fr)]">
-        <aside className="space-y-4">
-          <div>
-            <button onClick={() => setSelectedId("all")} className={cn("flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-left text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/30", selectedId === "all" ? "bg-secondary font-medium" : "text-muted-foreground hover:bg-accent")}>
-              <span>全部音乐</span><span className="text-xs tabular-nums">{tracks.length}</span>
-            </button>
-            <div className="mb-2 mt-4 flex items-center justify-between px-3">
-              <h2 className="text-xs font-medium text-muted-foreground">播放列表</h2>
-              <span className="text-xs text-muted-foreground">{playlists.length}</span>
-            </div>
-            <div className="space-y-0.5">
-              {playlists.map((playlist) => (
-                <button key={playlist.id} onClick={() => setSelectedId(playlist.id)} className={cn("flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-left text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/30", selectedId === playlist.id ? "bg-secondary font-medium" : "text-muted-foreground hover:bg-accent")}>
-                  <span className="truncate">{playlist.name}</span><span className="ml-2 text-xs tabular-nums">{playlist.trackIds.length}</span>
-                </button>
-              ))}
-            </div>
-            {playlists.length === 0 ? <p className="px-3 py-2 text-xs text-muted-foreground">按节目创建自己的歌曲列表。</p> : null}
-          </div>
-
-          <div className="flex gap-2">
-            <Input value={newPlaylist} onChange={(event) => setNewPlaylist(event.target.value)} placeholder="新列表名称" maxLength={60} onKeyDown={(event) => { if (event.key === "Enter") void createPlaylist(); }} />
-            <Button variant="outline" size="icon" onClick={() => void createPlaylist()} disabled={!newPlaylist.trim()} aria-label="创建播放列表"><ListPlus /></Button>
-          </div>
-
-          {selected ? (
-            <div className="flex gap-2">
-              <Button className="min-w-0 flex-1" onClick={() => { void onSettings({ activePlaylistId: selected.id }).then(onOpenStudio); }}><Play />播出列表</Button>
-              <Button variant="ghost" size="icon" className="text-destructive" onClick={() => { if (window.confirm(`删除列表“${selected.name}”？歌曲会保留。`)) { void run(async () => { await api.deletePlaylist(selected.id); if (settings.activePlaylistId === selected.id) await api.updateSettings({ activePlaylistId: "all" }); }).then(() => setSelectedId("all")); } }} aria-label={`删除列表${selected.name}`}><Trash2 /></Button>
-            </div>
-          ) : <Button variant="outline" className="w-full" onClick={() => { void onSettings({ activePlaylistId: "all" }).then(onOpenStudio); }}><Play />播出全部音乐</Button>}
-        </aside>
-
-        <section className="min-w-0 space-y-3" aria-label="歌曲列表">
+      <section className="min-w-0 space-y-3" aria-label="歌曲列表">
           <div className="relative">
             <Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索标题或艺术家" aria-label="搜索标题或艺术家" className="pl-9" />
@@ -358,7 +334,8 @@ export function LibraryPage({ tracks, playlists, settings, decoder, onRefresh, o
 
           <div className="flex items-center justify-between gap-3 px-1 text-xs text-muted-foreground">
             <span>
-              共 {visibleTracks.length} 首 · 预计 {formatTime(durationSummary.seconds)}
+              共 {tracks.length} 首 · 预计 {formatTime(durationSummary.seconds)}
+              {estimatedCompletion ? ` · 约 ${estimatedCompletion} 完成` : ""}
               {durationSummary.pending > 0 ? ` · ${durationSummary.pending} 首待分析` : ""}
             </span>
             {canReorder ? <span className="hidden sm:inline">拖拽手柄排序</span> : null}
@@ -409,19 +386,14 @@ export function LibraryPage({ tracks, playlists, settings, decoder, onRefresh, o
                     className="cursor-grab text-muted-foreground active:cursor-grabbing"
                     aria-label={`拖拽排序${track.title}`}
                     title="拖拽排序"
-                  ><GripVertical /></Button><Button variant="ghost" size="icon" onClick={() => move(track.id, -1)} disabled={trackPositions.get(track.id) === 0} aria-label={`上移${track.title}`}><ArrowUp /></Button><Button variant="ghost" size="icon" onClick={() => move(track.id, 1)} disabled={trackPositions.get(track.id) === visibleTracks.length - 1} aria-label={`下移${track.title}`}><ArrowDown /></Button></> : null}
-                  <TrackEditor key={track.id} track={track} settings={settings} onRefresh={onRefresh} />
-                  {selected ? <Button variant="ghost" size="icon" onClick={() => void run(() => api.updatePlaylist(selected.id, { trackIds: selected.trackIds.filter((id) => id !== track.id) }))} aria-label={`从列表移除${track.title}`}><Trash2 /></Button> : <>
-                    {playlists.length ? <select aria-label={`把${track.title}加入列表`} value="" onChange={(event) => addToPlaylist(track, event.target.value)} className="h-8 w-28 rounded-md border border-input bg-background px-2 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring/30"><option value="">加入列表</option>{playlists.map((playlist) => <option key={playlist.id} value={playlist.id}>{playlist.name}</option>)}</select> : null}
-                    <Button variant="ghost" size="icon" onClick={() => { if (window.confirm(desktop ? `从本次列表移除“${track.title}”？不会删除源文件。` : `删除“${track.title}”及其本地音频？`)) void run(() => api.deleteTrack(track.id)); }} aria-label={`${desktop ? "移除" : "删除"}${track.title}`}><Trash2 className="text-destructive" /></Button>
-                  </>}
+                  ><GripVertical /></Button><Button variant="ghost" size="icon" onClick={() => move(track.id, -1)} disabled={trackPositions.get(track.id) === 0} aria-label={`上移${track.title}`}><ArrowUp /></Button><Button variant="ghost" size="icon" onClick={() => move(track.id, 1)} disabled={trackPositions.get(track.id) === tracks.length - 1} aria-label={`下移${track.title}`}><ArrowDown /></Button></> : null}
+                  <Button variant="ghost" size="icon" onClick={() => { if (window.confirm(desktop ? `从本次播放列表移除“${track.title}”？不会删除源文件。` : `删除“${track.title}”及其本地音频？`)) void run(() => api.deleteTrack(track.id)); }} aria-label={`${desktop ? "移除" : "删除"}${track.title}`}><Trash2 className="text-destructive" /></Button>
                 </div>
               </div>
             ))}
-            {selectedTracks.length === 0 ? <div className="px-6 py-14 text-center"><p className="text-sm font-medium">{query ? "没有匹配的歌曲" : "这个列表还没有音乐"}</p><p className="mt-1 text-xs text-muted-foreground">{query ? "试试其他标题或艺术家。" : "点击“导入音乐”添加歌曲。"}</p></div> : null}
+            {selectedTracks.length === 0 ? <div className="px-6 py-14 text-center"><p className="text-sm font-medium">{query ? "没有匹配的歌曲" : "还没有音乐"}</p><p className="mt-1 text-xs text-muted-foreground">{query ? "试试其他标题或艺术家。" : "点击“导入音乐”添加歌曲。"}</p></div> : null}
           </div>
-        </section>
-      </div>
+      </section>
       {error ? <div role="alert" className="rounded-lg border border-destructive/25 bg-destructive/5 px-4 py-3 text-sm text-destructive">{error}</div> : null}
     </div>
   );

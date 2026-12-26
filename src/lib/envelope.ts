@@ -1,4 +1,6 @@
 import type { FadeAnalysis, FadeReason } from "@shared/types";
+import { MAX_LOUDNESS_BOOST_GAIN } from "./loudness";
+import { CONTROL_FADE_SECONDS } from "./control-fade";
 import { clamp } from "./utils";
 
 export interface EnvelopePlan {
@@ -102,13 +104,13 @@ export function planEnvelope({
   analysis?: AnalysisHint | null;
 }): EnvelopePlan {
   const safeRemaining = Math.max(0.05, remaining);
-  const target = clamp(targetGain, 0, 1);
+  const target = clamp(targetGain, 0, MAX_LOUDNESS_BOOST_GAIN);
   const reason = analysis?.reason ?? "fallback";
   const fadeOut = clamp(analysis?.fadeOutSeconds ?? 4, 0.1, 12);
   const alreadyFading = resume && safeRemaining <= fadeOut + 0.05;
   const attack = alreadyFading
     ? 0
-    : Math.min(resume ? 0.35 : Math.max(0, fadeIn), safeRemaining * 0.25);
+    : Math.min(resume ? CONTROL_FADE_SECONDS : Math.max(0, fadeIn), safeRemaining * 0.25);
   const release = alreadyFading
     ? safeRemaining
     : Math.min(fadeOut, safeRemaining - attack);

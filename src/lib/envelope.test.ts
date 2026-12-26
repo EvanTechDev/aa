@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createGainCurves, fadeCurveValue, planEnvelope } from "./envelope";
+import { MAX_LOUDNESS_BOOST_GAIN } from "./loudness";
 
 const base = {
   remaining: 200,
@@ -83,7 +84,8 @@ describe("自适应广播音量包络", () => {
   test("自然渐弱不额外收束高频，目标音量始终安全", () => {
     const natural = planEnvelope({ ...base, analysis: { fadeOutSeconds: 1.4, reason: "natural" } });
     expect(natural.toneEndHz).toBeNull();
-    expect(planEnvelope({ ...base, targetGain: 4 }).targetGain).toBe(1);
+    expect(planEnvelope({ ...base, targetGain: 1.25 }).targetGain).toBe(1.25);
+    expect(planEnvelope({ ...base, targetGain: 4 }).targetGain).toBeCloseTo(MAX_LOUDNESS_BOOST_GAIN);
     expect(planEnvelope({ ...base, targetGain: -1 }).targetGain).toBe(0);
   });
 });

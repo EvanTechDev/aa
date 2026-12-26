@@ -6,15 +6,16 @@
   "scripts": {
     "dev": "concurrently --kill-others --names API,WEB \"bun run dev:server\" \"bun run dev:web\"",
     "dev:server": "bun --watch server/index.ts",
-    "dev:web": "bunx vite",
-    "build": "bunx vite build",
+    "dev:web": "bun run build:worklet && bunx vite",
+    "build": "bun run build:worklet && bunx vite build",
     "start": "bun server/index.ts",
     "test": "bun test",
     "typecheck": "bunx tsc --noEmit",
     "setup:kgm": "bun scripts/install-kgm-decoder.ts",
     "desktop:prepare": "bun run build && bun run setup:kgm && bun run scripts/build-desktop-server.ts",
     "desktop:build": "tauri build",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "build:worklet": "bun scripts/build-worklet.ts"
   },
   "dependencies": {
     "@radix-ui/react-dialog": "latest",

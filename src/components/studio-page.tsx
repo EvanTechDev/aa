@@ -1,17 +1,16 @@
 import { useEffect, useState } from "react";
 import { CircleStop, Pause, Play, SkipForward } from "lucide-react";
-import type { Playlist, Schedule, Settings, Track } from "@shared/types";
+import type { Settings, Track } from "@shared/types";
 import type { PlayerSnapshot } from "@/hooks/use-broadcast-player";
 import { Button } from "@/components/ui/button";
 import { Slider } from "@/components/ui/slider";
+import { Switch } from "@/components/ui/switch";
 import { CommittedSlider } from "@/components/ui/committed-slider";
 import { cn, formatTime } from "@/lib/utils";
 
 interface StudioPageProps {
   tracks: Track[];
   queue: Track[];
-  playlists: Playlist[];
-  schedules: Schedule[];
   settings: Settings;
   player: PlayerSnapshot & {
     playTrack: (track: Track) => Promise<void>;
@@ -43,6 +42,15 @@ function VolumeControl({ settings, onSettings }: Pick<StudioPageProps, "settings
     </div>
   );
 }
+
+const ENHANCEMENT_OPTIONS = [
+  { key: "shortTermLeveling", label: "短期响度微调", description: "缓慢缩小极端段落落差" },
+  { key: "busCompression", label: "轻度总线压缩", description: "约 1.3:1，保留音乐动态" },
+  { key: "multibandDynamics", label: "多频段动态", description: "低／中／高频独立轻控制" },
+  { key: "deEsser", label: "De-esser", description: "只减弱过强齿音，最多约 2 dB" },
+  { key: "subsonicHighPass", label: "异常次声高通", description: "仅在分析发现异常时启用" },
+  { key: "stereoWidth", label: "轻微立体声宽度", description: "Side 最多 +1 dB，保持单声道兼容" },
+] as const;
 
 export function StudioPage({ tracks, queue, settings, player, onSettings }: StudioPageProps) {
   const current = tracks.find((track) => track.id === player.currentTrackId)
@@ -125,8 +133,8 @@ export function StudioPage({ tracks, queue, settings, player, onSettings }: Stud
         </section>
       ) : (
         <section className="flex min-h-64 flex-col justify-center py-12">
-          <h1 className="text-xl font-semibold">当前列表还没有音乐</h1>
-          <p className="mt-2 text-sm text-muted-foreground">先到曲库导入音频，或把歌曲加入这个播放列表。</p>
+          <h1 className="text-xl font-semibold">还没有音乐</h1>
+          <p className="mt-2 text-sm text-muted-foreground">先到播放列表页面导入音频，再开始播放。</p>
         </section>
       )}
 
@@ -185,6 +193,31 @@ export function StudioPage({ tracks, queue, settings, player, onSettings }: Stud
                 <span className="flex justify-between text-xs text-muted-foreground"><span>默认淡入</span><span className="tabular-nums">{settings.fadeInSeconds} 秒</span></span>
                 <CommittedSlider value={settings.fadeInSeconds} min={0} max={15} step={0.5} onCommit={(value) => void onSettings({ fadeInSeconds: value })} aria-label="开始淡入秒数" />
               </label>
+            </div>
+          </details>
+
+          <details className="border-t border-border pt-4 text-sm">
+            <summary className="w-fit cursor-pointer list-none rounded-md px-1 py-1 font-medium outline-none transition-colors hover:text-primary focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background [&::-webkit-details-marker]:hidden">音质增强</summary>
+            <div className="mt-5 grid gap-5 sm:grid-cols-3">
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-xs text-muted-foreground">启用可选增强</span>
+                <Switch aria-label="启用可选增强" checked={settings.audioEnhancementEnabled} onCheckedChange={(checked) => onSettings({ audioEnhancementEnabled: checked })} />
+              </div>
+              {ENHANCEMENT_OPTIONS.map((option) => (
+                <div key={option.key} className="flex items-start justify-between gap-3">
+                  <span>
+                    <span className="block text-xs text-muted-foreground">{option.label}</span>
+                    <span className="mt-1 block text-[11px] leading-4 text-muted-foreground/70">{option.description}</span>
+                  </span>
+                  <Switch
+                    aria-label={option.label}
+                    checked={settings[option.key]}
+                    disabled={!settings.audioEnhancementEnabled}
+                    onCheckedChange={(checked) => onSettings({ [option.key]: checked } as Partial<Settings>)}
+                  />
+                </div>
+              ))}
+              <p className="col-span-full text-[11px] leading-4 text-muted-foreground/70">真峰值保护始终启用；可选效果默认关闭。</p>
             </div>
           </details>
         </div>

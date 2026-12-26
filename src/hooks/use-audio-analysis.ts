@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef } from "react";
 import { api } from "@/lib/api";
-import { analyzeAudioUrl } from "@/lib/audio-analysis";
+import {
+  analyzeAudioUrlOffloaded,
+  AudioAnalysisWorkerClient,
+} from "@/lib/audio-analysis-offload";
 import { ADAPTIVE_ANALYSIS_ALGORITHM, type FadeAnalysis, type Track } from "@shared/types";
 
 interface AnalysisResult {
@@ -14,6 +17,7 @@ export function useAudioAnalysis(
   acceptAnalysis: (id: string, duration: number, analysis: FadeAnalysis) => void,
 ) {
   const contextRef = useRef<AudioContext | null>(null);
+  const analysisClientRef = useRef<AudioAnalysisWorkerClient | null>(null);
   const tasksRef = useRef(new Map<string, Promise<AnalysisResult>>());
   const acceptRef = useRef(acceptAnalysis);
   acceptRef.current = acceptAnalysis;
@@ -27,7 +31,12 @@ export function useAudioAnalysis(
 
     const task = (async () => {
       if (!contextRef.current) contextRef.current = new AudioContext();
-      const result = await analyzeAudioUrl(`/api/media/${track.id}`, contextRef.current);
+      if (!analysisClientRef.current) analysisClientRef.current = new AudioAnalysisWorkerClient();
+      const result = await analyzeAudioUrlOffloaded(
+        `/api/media/${track.id}`,
+        contextRef.current,
+        analysisClientRef.current,
+      );
       acceptRef.current(track.id, result.duration, result.analysis);
       try {
         await api.saveAnalysis(track.id, result.duration, result.analysis);
@@ -69,6 +78,8 @@ export function useAudioAnalysis(
   }, [analyze, enabled, tracks]);
 
   useEffect(() => () => {
+    analysisClientRef.current?.terminate();
+    analysisClientRef.current = null;
     void contextRef.current?.close();
   }, []);
 

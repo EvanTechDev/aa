@@ -27,6 +27,7 @@ import {
   MAX_UPLOAD_FILE_BYTES,
   SUPPORTED_EXTENSIONS,
 } from "./constants.ts";
+import { sha256FileOrNull } from "./content-hash.ts";
 import { HttpError, messageFromError } from "./errors.ts";
 import { resolveInside } from "./files.ts";
 import {
@@ -83,6 +84,7 @@ function trackFromFile(
   source: Track["source"],
   sourcePath: string | undefined,
   decodedFromKgm: boolean,
+  contentHash: string | null,
 ): Track {
   const metadata = parseAudioFileName(originalName);
   return {
@@ -95,6 +97,7 @@ function trackFromFile(
     source,
     ...(sourcePath === undefined ? {} : { sourcePath }),
     decodedFromKgm,
+    contentHash,
     addedAt: new Date().toISOString(),
     duration: null,
     volume: null,
@@ -289,9 +292,6 @@ export class LibraryImporter {
       const current = state.tracks.find((item) => item.id === id);
       if (!current) throw new HttpError(404, "Track not found");
       state.tracks = state.tracks.filter((item) => item.id !== id);
-      for (const playlist of state.playlists) {
-        playlist.trackIds = playlist.trackIds.filter((trackId) => trackId !== id);
-      }
     });
     await removePaths(pathsToRemove);
   }
@@ -373,6 +373,7 @@ export class LibraryImporter {
         "local",
         sourcePath,
         false,
+        await sha256FileOrNull(sourcePath),
       );
       state.tracks.push(track);
       return track;
@@ -384,7 +385,7 @@ export class LibraryImporter {
     try {
       await copyFile(sourcePath, stagedPath, fsConstants.COPYFILE_EXCL);
       created.add(stagedPath);
-      const decoded = await this.decoder.decode(stagedPath);
+      const decoded = await this.decoder.decode(stagedPath, originalName);
       created.add(decoded.path);
       mediaPath = join(
         this.sessionCacheDir(),
@@ -401,6 +402,7 @@ export class LibraryImporter {
         "folder",
         sourcePath,
         true,
+        await sha256FileOrNull(stagedPath),
       );
       await rm(stagedPath, { force: true });
       state.tracks.push(track);
@@ -435,7 +437,7 @@ export class LibraryImporter {
       try {
         await stage(originalPath);
         created.add(originalPath);
-        const decoded = await this.decoder.decode(originalPath);
+        const decoded = await this.decoder.decode(originalPath, originalName);
         created.add(decoded.path);
         mediaPath = join(
           this.directories.musicDir,
@@ -452,6 +454,7 @@ export class LibraryImporter {
           source,
           sourcePath,
           true,
+          await sha256FileOrNull(originalPath),
         );
         state.tracks.push(track);
         return track;
@@ -479,6 +482,7 @@ export class LibraryImporter {
         source,
         sourcePath,
         false,
+        await sha256FileOrNull(mediaPath),
       );
       state.tracks.push(track);
       return track;

@@ -5,7 +5,9 @@ import {
 } from "@shared/types";
 import { clamp } from "./utils";
 import { alignFadeStartToBeat, analyzeBeats, analyzeIntro } from "./intro-beats";
+import { detectTrailingAudioLogo } from "./audio-watermark";
 import { measureLoudness } from "./loudness";
+import { analyzeShortTermGain, analyzeSubsonicHighPass } from "./short-term-loudness";
 
 const WINDOW_SECONDS = 0.05;
 const TAIL_SECONDS = 30;
@@ -91,6 +93,10 @@ export function analyzePcm(
       truePeakDbtp: null,
       loudnessRange: null,
       loudnessGainDb: 0,
+      shortTermGain: null,
+      subsonicHighPassHz: null,
+      audioLogoStart: null,
+      audioLogoEnd: null,
       reason: "fallback",
       algorithm: ADAPTIVE_ANALYSIS_ALGORITHM,
     };
@@ -113,10 +119,19 @@ export function analyzePcm(
   }
 
   const referenceRms = Math.max(0.0001, percentile(referenceWindows, 0.75));
-  const tailStart = Math.max(0, totalSamples - Math.floor(TAIL_SECONDS * sampleRate));
+  const audioLogo = detectTrailingAudioLogo({
+    channels,
+    sampleRate,
+    duration,
+    referenceRms,
+    rmsEnvelope: envelope,
+  });
+  const contentEnd = audioLogo ? Math.max(0, audioLogo.start - 0.1) : duration;
+  const contentEndSamples = Math.min(totalSamples, Math.floor(contentEnd * sampleRate));
+  const tailStart = Math.max(0, contentEndSamples - Math.floor(TAIL_SECONDS * sampleRate));
   const tailRms: number[] = [];
-  for (let start = tailStart; start < totalSamples; start += windowSize) {
-    tailRms.push(rmsForWindow(channels, start, start + windowSize));
+  for (let start = tailStart; start < contentEndSamples; start += windowSize) {
+    tailRms.push(rmsForWindow(channels, start, Math.min(contentEndSamples, start + windowSize)));
   }
 
   const audibleThreshold = Math.max(0.000025, referenceRms * 0.012);
@@ -130,9 +145,9 @@ export function analyzePcm(
 
   if (lastAudibleIndex < 0) {
     return {
-      effectiveEnd: duration,
-      fadeOutSeconds: Math.min(4, duration),
-      trailingSilence: TAIL_SECONDS,
+      effectiveEnd: contentEnd,
+      fadeOutSeconds: Math.min(4, contentEnd),
+      trailingSilence: Math.max(0, duration - contentEnd),
       endingRms: 0,
       energyTrend: 0,
       startAt: 0,
@@ -143,20 +158,25 @@ export function analyzePcm(
       truePeakDbtp: null,
       loudnessRange: null,
       loudnessGainDb: 0,
+      shortTermGain: null,
+      subsonicHighPassHz: null,
+      audioLogoStart: audioLogo?.start ?? null,
+      audioLogoEnd: audioLogo?.end ?? null,
       reason: "fallback" satisfies FadeReason,
       algorithm: ADAPTIVE_ANALYSIS_ALGORITHM,
     };
   }
 
   const lastAudibleSample = Math.min(
-    totalSamples,
+    contentEndSamples,
     tailStart + (lastAudibleIndex + 1) * windowSize,
   );
   const lastAudible = lastAudibleSample / sampleRate;
   const trailingSilence = Math.max(0, duration - lastAudible);
-  const effectiveEnd = trailingSilence > 0.5
-    ? clamp(lastAudible + 0.05, 0, duration)
-    : duration;
+  const contentTrailingSilence = Math.max(0, contentEnd - lastAudible);
+  const effectiveEnd = contentTrailingSilence > 0.5
+    ? clamp(lastAudible + 0.05, 0, contentEnd)
+    : contentEnd;
 
   const endingWindowStart = Math.max(0, lastAudible - 1);
   const endingRms = rmsForWindow(
@@ -170,9 +190,9 @@ export function analyzePcm(
 
   let fadeOutSeconds: number;
   let reason: FadeReason;
-  if (trailingSilence > 1.25) {
+  if (contentTrailingSilence > 1.25) {
     reason = "trailing-silence";
-    fadeOutSeconds = clamp(1.8 - trailingSilence * 0.08, 0.9, 1.8);
+    fadeOutSeconds = clamp(1.8 - contentTrailingSilence * 0.08, 0.9, 1.8);
   } else if (endingRatio <= 0.16 || trend < -3) {
     reason = "natural";
     fadeOutSeconds = clamp(1.6 + clamp(trend, -4, 0) * 0.12, 1, 1.6);
@@ -207,8 +227,25 @@ export function analyzePcm(
     fadeOutSeconds = clamp(effectiveEnd - fadeStart, 0.1, 6.8);
   }
 
-  const loudness = measureLoudness(channels, sampleRate);
+  const loudnessEndSample = Math.min(totalSamples, Math.ceil(effectiveEnd * sampleRate));
+  const loudnessChannels = loudnessEndSample === totalSamples
+    ? channels
+    : channels.map((channel) => channel.slice(0, loudnessEndSample));
+  const loudness = measureLoudness(loudnessChannels, sampleRate);
   const loudnessGainDb = loudness.loudnessGainDb;
+  const shortTermGain = analyzeShortTermGain(loudnessChannels, sampleRate, {
+    startAt,
+    endAt: effectiveEnd,
+    fadeInSeconds: intro.suggestedFadeInSeconds,
+    fadeOutSeconds,
+    integratedLufs: loudness.integratedLufs,
+  });
+  const subsonicHighPassHz = analyzeSubsonicHighPass(
+    loudnessChannels,
+    sampleRate,
+    startAt,
+    effectiveEnd,
+  );
 
   return {
     effectiveEnd,
@@ -224,6 +261,10 @@ export function analyzePcm(
     truePeakDbtp: loudness.truePeakDbtp,
     loudnessRange: loudness.loudnessRange,
     loudnessGainDb,
+    shortTermGain,
+    subsonicHighPassHz,
+    audioLogoStart: audioLogo?.start ?? null,
+    audioLogoEnd: audioLogo?.end ?? null,
     reason,
     algorithm: ADAPTIVE_ANALYSIS_ALGORITHM,
   };

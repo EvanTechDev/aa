@@ -15,6 +15,13 @@
   },
   "bundle": {
     "active": true,
+    "fileAssociations": [
+      {
+        "ext": ["mp3", "wav", "ogg", "flac", "m4a", "aac", "opus", "mp4"],
+        "name": "ShenglangRadio.Media",
+        "description": "播放器媒体文件"
+      }
+    ],
     "targets": ["nsis"],
     "publisher": "播放器",
     "icon": [
